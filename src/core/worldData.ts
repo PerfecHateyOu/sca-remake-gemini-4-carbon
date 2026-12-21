@@ -206,7 +206,7 @@ export const WORLD_NPCS: readonly NpcDef[] = [
     name: 'Lina the Loom-Weaver',
     role: 'Keeper of the Grove Loom',
     regionId: 'whispering_grove',
-    position: { x: -112, z: -136 },
+    position: { x: -105, z: -140 },
     cloakColor: '#4d9e5f',
     accentColor: '#f5c249',
     voicePitchHz: 392.0,

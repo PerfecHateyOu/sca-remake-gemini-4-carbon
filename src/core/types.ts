@@ -246,6 +246,14 @@ export interface AccessibilitySettings {
   highContrastRipples: boolean;
 }
 
+export type GraphicsQualityMode = 'auto' | 'high' | 'balanced' | 'performance';
+
+export interface ControlSettings {
+  autoFollowCamera: boolean;
+  cameraSensitivity: number; // 0.5..1.8
+  graphicsQuality: GraphicsQualityMode;
+}
+
 export interface GameSaveState {
   version: number;
   savedAt: number;
@@ -255,8 +263,10 @@ export interface GameSaveState {
   playerYaw: number;
   currentRegion: RegionId;
 
-  // Tutorial / Onboarding milestones
-  onboardingStep: number; // 0..5
+  // Tutorial / Onboarding & Story milestones
+  onboardingStep: number; // 0..6 (6 = newcomer tutorial complete)
+  storyPrologueSeen: boolean;
+  tutorialSkipped: boolean;
 
   // RPG Progression
   xp: number;
@@ -269,10 +279,11 @@ export interface GameSaveState {
   learnedMelodies: string[];
   customMelodies: MelodyDef[];
 
-  // World Restoration State
+  // World Restoration & Boss State
   attunedShrines: RegionId[];
   restoredConduits: RegionId[];
   resolvedSilences: string[];
+  defeatedBosses: string[];
   collectedShards: Record<string, number[]>;
   collectedMemories: string[];
   completedEarTrials: string[];
@@ -288,4 +299,5 @@ export interface GameSaveState {
   // Settings
   audio: AudioSettings;
   accessibility: AccessibilitySettings;
+  controls: ControlSettings;
 }

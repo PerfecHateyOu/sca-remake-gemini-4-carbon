@@ -3,6 +3,11 @@ import { CORE_REQUIRED_EMOTIONS } from '../core/quests';
 import { ALL_REGION_IDS, REGIONS } from '../core/regions';
 import { RESONANCE_STONES } from '../core/stones';
 import {
+  BEGINNING_BOSS_ID,
+  BEGINNING_BOSS_POSITION,
+  HOLLOW_MAESTRO_BOSS,
+} from '../core/tutorialAndBoss';
+import {
   EmotionId,
   GameSaveState,
   RegionId,
@@ -24,6 +29,7 @@ export type InteractableKind =
   | 'core_aspect'
   | 'npc'
   | 'silence'
+  | 'boss'
   | 'memory'
   | 'ear_trial'
   | 'waystone';
@@ -89,6 +95,17 @@ export class WorldEntities {
   private earTrialMeshes = new Map<string, THREE.Group>();
   private updraftGroups = new Map<string, THREE.Group>();
 
+  // Beginning Storyline Boss: The Hollow Maestro
+  private bossGroup: THREE.Group | null = null;
+  private bossBodyPivot: THREE.Group | null = null;
+  private bossCoreMesh: THREE.Mesh | null = null;
+  private bossRingA: THREE.Mesh | null = null;
+  private bossRingB: THREE.Mesh | null = null;
+  private bossAuraRing: THREE.Mesh | null = null;
+  private bossShieldOrbitGroup: THREE.Group | null = null;
+  private bossShieldMeshes: THREE.Mesh[] = [];
+  private bossShieldsCount = 3;
+
   private activeWaves: WorldWave[] = [];
   private pulseGuideLine: THREE.Line | null = null;
   private pulseGuideTimer = 0;
@@ -99,6 +116,7 @@ export class WorldEntities {
     this.buildSoundCoreAspects();
     this.buildNpcs();
     this.buildSilences();
+    this.buildBeginningBoss();
     this.buildLoreMemories();
     this.buildOptionalEarTrials();
     this.buildThermalUpdrafts();
@@ -111,7 +129,7 @@ export class WorldEntities {
     const ctx = canvas.getContext('2d');
     if (ctx) {
       ctx.clearRect(0, 0, 320, 96);
-      ctx.fillStyle = 'rgba(15, 22, 30, 0.84)';
+      ctx.fillStyle = 'rgba(15, 22, 30, 0.86)';
       ctx.beginPath();
       ctx.roundRect(12, 12, 296, 72, 22);
       ctx.fill();
@@ -132,10 +150,25 @@ export class WorldEntities {
 
     const tex = new THREE.CanvasTexture(canvas);
     tex.needsUpdate = true;
-    const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+    const mat = new THREE.SpriteMaterial({
+      map: tex,
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+      opacity: 0.94,
+    });
     const sprite = new THREE.Sprite(mat);
-    sprite.scale.set(3.8, 1.15, 1);
-    sprite.renderOrder = 10;
+    sprite.scale.set(2.85, 0.86, 1);
+    sprite.renderOrder = 6;
+    const worldPos = new THREE.Vector3();
+    sprite.onBeforeRender = (_renderer, _scene, camera) => {
+      sprite.getWorldPosition(worldPos);
+      const dist = camera.position.distanceTo(worldPos);
+      // Fade cleanly away when camera passes within 7m (prevents giant close-up label photobombing!) or beyond 68m
+      const nearFade = THREE.MathUtils.smoothstep(dist, 5.2, 8.8);
+      const farFade = 1 - THREE.MathUtils.smoothstep(dist, 54, 72);
+      mat.opacity = 0.94 * nearFade * farFade;
+    };
     return sprite;
   }
 
@@ -595,6 +628,187 @@ export class WorldEntities {
     }
   }
 
+  private buildBeginningBoss(): void {
+    const bx = BEGINNING_BOSS_POSITION.x;
+    const bz = BEGINNING_BOSS_POSITION.z;
+    const by = getTerrainHeight(bx, bz);
+
+    const group = new THREE.Group();
+    group.position.set(bx, by, bz);
+
+    // Dark amethyst hush aura ring pressed onto the meadow floor
+    const aura = new THREE.Mesh(
+      new THREE.RingGeometry(2.8, 5.4, 40),
+      new THREE.MeshBasicMaterial({
+        color: '#8f64d6',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.34,
+        depthWrite: false,
+      })
+    );
+    aura.rotation.x = -Math.PI / 2;
+    aura.position.y = 0.09;
+    group.add(aura);
+    this.bossAuraRing = aura;
+
+    const innerFloorDisc = new THREE.Mesh(
+      new THREE.CircleGeometry(2.75, 28),
+      new THREE.MeshBasicMaterial({
+        color: '#171124',
+        transparent: true,
+        opacity: 0.45,
+        depthWrite: false,
+      })
+    );
+    innerFloorDisc.rotation.x = -Math.PI / 2;
+    innerFloorDisc.position.y = 0.06;
+    group.add(innerFloorDisc);
+
+    // Floating body pivot so the Maestro hovers ominously above the ground
+    const bodyPivot = new THREE.Group();
+    bodyPivot.position.y = 0.85;
+    group.add(bodyPivot);
+    this.bossBodyPivot = bodyPivot;
+
+    const obsidianMat = new THREE.MeshStandardMaterial({
+      color: '#1d1c2e',
+      emissive: '#22153c',
+      emissiveIntensity: 0.35,
+      roughness: 0.52,
+      metalness: 0.28,
+      flatShading: true,
+    });
+
+    const goldTrimMat = new THREE.MeshStandardMaterial({
+      color: '#dfb057',
+      emissive: '#785016',
+      emissiveIntensity: 0.32,
+      roughness: 0.3,
+      metalness: 0.72,
+    });
+
+    // Sculpted towering cloak silhouette (~6.2m)
+    const lowerCloak = new THREE.Mesh(new THREE.ConeGeometry(1.75, 4.1, 8), obsidianMat);
+    lowerCloak.position.y = 2.05;
+    lowerCloak.castShadow = true;
+    bodyPivot.add(lowerCloak);
+
+    // Sculpted mantle shoulders
+    const shoulders = new THREE.Mesh(new THREE.CylinderGeometry(1.55, 0.95, 1.25, 8), obsidianMat);
+    shoulders.position.y = 4.25;
+    shoulders.castShadow = true;
+    bodyPivot.add(shoulders);
+
+    const collarRing = new THREE.Mesh(new THREE.TorusGeometry(1.22, 0.09, 6, 18), goldTrimMat);
+    collarRing.rotation.x = Math.PI / 2;
+    collarRing.position.y = 4.82;
+    bodyPivot.add(collarRing);
+
+    // Masked silent conductor visage & fractured crest
+    const mask = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.68, 0),
+      new THREE.MeshStandardMaterial({
+        color: '#dcd6eb',
+        emissive: '#593d8c',
+        emissiveIntensity: 0.45,
+        roughness: 0.25,
+        flatShading: true,
+      })
+    );
+    mask.scale.set(0.85, 1.22, 0.78);
+    mask.position.y = 5.45;
+    bodyPivot.add(mask);
+
+    const crown = new THREE.Mesh(new THREE.ConeGeometry(0.88, 1.15, 6), goldTrimMat);
+    crown.position.y = 6.38;
+    crown.rotation.y = Math.PI / 6;
+    bodyPivot.add(crown);
+
+    // Pulsing dissonant amethyst core heart embedded in chest
+    const core = new THREE.Mesh(
+      new THREE.OctahedronGeometry(0.64, 0),
+      new THREE.MeshStandardMaterial({
+        color: '#c792ff',
+        emissive: '#a25cff',
+        emissiveIntensity: 1.35,
+        roughness: 0.14,
+        metalness: 0.2,
+      })
+    );
+    core.position.set(0, 3.65, 0.62);
+    bodyPivot.add(core);
+    this.bossCoreMesh = core;
+
+    // Twin tilted gyroscopic baton rings
+    const ringA = new THREE.Mesh(
+      new THREE.TorusGeometry(2.55, 0.085, 8, 36),
+      new THREE.MeshStandardMaterial({
+        color: '#b47cff',
+        emissive: '#7f42d6',
+        emissiveIntensity: 0.85,
+        metalness: 0.5,
+        roughness: 0.25,
+      })
+    );
+    ringA.position.y = 3.75;
+    ringA.rotation.x = Math.PI * 0.34;
+    bodyPivot.add(ringA);
+    this.bossRingA = ringA;
+
+    const ringB = new THREE.Mesh(new THREE.TorusGeometry(3.05, 0.065, 8, 40), goldTrimMat);
+    ringB.position.y = 3.75;
+    ringB.rotation.set(Math.PI * 0.62, 0.4, 0);
+    bodyPivot.add(ringB);
+    this.bossRingB = ringB;
+
+    // 3 Orbiting Dissonance Shield Shards (one shatters per cleared Boss Phase!)
+    const shieldOrbit = new THREE.Group();
+    shieldOrbit.position.y = 3.55;
+    bodyPivot.add(shieldOrbit);
+    this.bossShieldOrbitGroup = shieldOrbit;
+    this.bossShieldMeshes = [];
+
+    const shieldMat = new THREE.MeshStandardMaterial({
+      color: '#d8b4ff',
+      emissive: '#9b59ff',
+      emissiveIntensity: 1.1,
+      roughness: 0.18,
+      metalness: 0.35,
+      flatShading: true,
+    });
+
+    for (let i = 0; i < 3; i++) {
+      const ang = (i / 3) * Math.PI * 2;
+      const shard = new THREE.Mesh(new THREE.OctahedronGeometry(0.46, 0), shieldMat);
+      shard.scale.set(0.8, 1.55, 0.8);
+      shard.position.set(Math.cos(ang) * 3.4, Math.sin(ang * 2) * 0.25, Math.sin(ang) * 3.4);
+      shieldOrbit.add(shard);
+      this.bossShieldMeshes.push(shard);
+    }
+
+    // Floating floating title sprite high above the crown
+    const label = this.makeLabelSprite('The Hollow Maestro', 'Act I Boss · Sentinel of the Hush', '#c792ff');
+    label.scale.set(5.4, 1.62, 1);
+    label.position.set(0, 8.75, 0);
+    group.add(label);
+
+    this.bossGroup = group;
+    this.root.add(group);
+  }
+
+  public setBossShieldsVisible(shieldsRemaining: number): void {
+    this.bossShieldsCount = Math.max(0, Math.min(3, shieldsRemaining));
+    this.bossShieldMeshes.forEach((mesh, idx) => {
+      mesh.visible = idx < this.bossShieldsCount;
+    });
+  }
+
+  public getBeginningBossWorldPosition(): THREE.Vector3 {
+    const by = getTerrainHeight(BEGINNING_BOSS_POSITION.x, BEGINNING_BOSS_POSITION.z);
+    return new THREE.Vector3(BEGINNING_BOSS_POSITION.x, by + 2.5, BEGINNING_BOSS_POSITION.z);
+  }
+
   public spawnWorldRipple(pos: THREE.Vector3, colorHex: string, maxRadius: number = 9): void {
     // Primary slender luminous acoustic wave ring
     const mesh = new THREE.Mesh(
@@ -945,6 +1159,66 @@ export class WorldEntities {
           position: entry.group.position.clone(),
           activeTriadStone: stoodTriadStone,
         });
+      }
+    }
+
+    // 4b. Beginning Storyline Boss: The Hollow Maestro
+    if (this.bossGroup) {
+      const bossDefeated = state.defeatedBosses.includes(BEGINNING_BOSS_ID);
+      this.bossGroup.visible = !bossDefeated;
+      if (!bossDefeated) {
+        const bx = BEGINNING_BOSS_POSITION.x;
+        const bz = BEGINNING_BOSS_POSITION.z;
+        const d = Math.hypot(playerPos.x - bx, playerPos.z - bz);
+
+        if (d < 30) {
+          nearSilenceIntensity01 = Math.max(nearSilenceIntensity01, (1 - d / 30) * 0.92);
+        }
+
+        // Smoothly face the Traveler when approached
+        if (d < 38) {
+          const faceAngle = Math.atan2(playerPos.x - bx, playerPos.z - bz);
+          this.bossGroup.rotation.y = faceAngle;
+        }
+
+        if (this.bossBodyPivot) {
+          this.bossBodyPivot.position.y =
+            0.85 + (state.accessibility.reduceMotion ? 0 : Math.sin(elapsed * 1.9) * 0.28);
+        }
+        if (this.bossCoreMesh) {
+          this.bossCoreMesh.rotation.y += dt * 1.4 * motionScale;
+          const corePulse = 1 + Math.sin(elapsed * 3.8 * motionScale) * 0.1;
+          this.bossCoreMesh.scale.setScalar(corePulse);
+        }
+        if (this.bossRingA) {
+          this.bossRingA.rotation.z += dt * 0.72 * motionScale;
+          this.bossRingA.rotation.y += dt * 0.42 * motionScale;
+        }
+        if (this.bossRingB) {
+          this.bossRingB.rotation.z -= dt * 0.56 * motionScale;
+        }
+        if (this.bossShieldOrbitGroup) {
+          this.bossShieldOrbitGroup.rotation.y += dt * 1.05 * motionScale;
+          this.bossShieldMeshes.forEach((m, i) => {
+            m.rotation.y += dt * 2.1 * motionScale;
+            m.position.y = Math.sin(elapsed * 2.5 + i * 2.1) * 0.35;
+          });
+        }
+        if (this.bossAuraRing) {
+          const auraScale = 1 + Math.sin(elapsed * 2.4 * motionScale) * 0.05;
+          this.bossAuraRing.scale.setScalar(auraScale);
+        }
+
+        if (d < 8.6) {
+          consider({
+            kind: 'boss',
+            id: BEGINNING_BOSS_ID,
+            label: HOLLOW_MAESTRO_BOSS.name,
+            sublabel: 'Confront the Sentinel of the Hush · 3-Phase Musical Boss',
+            distance: Math.max(1.5, d * 0.45),
+            position: this.bossGroup.position.clone().add(new THREE.Vector3(0, 3.2, 0)),
+          });
+        }
       }
     }
 

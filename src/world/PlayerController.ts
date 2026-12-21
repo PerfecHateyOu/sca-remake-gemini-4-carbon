@@ -71,6 +71,9 @@ export class PlayerController {
   public cameraPitch = 0.32;
   public cameraDistance = 8.6;
   private currentFov = 58;
+  private cameraSensitivity = 1.0;
+  private recenterTargetYaw: number | null = null;
+  private recenterTargetPitch: number | null = null;
 
   // Input states
   private keysDown = new Set<string>();
@@ -78,6 +81,9 @@ export class PlayerController {
   private touchSprint = false;
   private touchJumpHeld = false;
   private isPointerDragging = false;
+  private activeLookPointerId: number | null = null;
+  private activeCanvasPointers = new Map<number, { x: number; y: number }>();
+  private lastPinchDistance: number | null = null;
   private lastPointerX = 0;
   private lastPointerY = 0;
 
@@ -345,6 +351,9 @@ export class PlayerController {
   public clearHeldInputs(): void {
     this.keysDown.clear();
     this.isPointerDragging = false;
+    this.activeLookPointerId = null;
+    this.activeCanvasPointers.clear();
+    this.lastPinchDistance = null;
     this.touchMoveVector.x = 0;
     this.touchMoveVector.y = 0;
     this.touchJumpHeld = false;
@@ -376,28 +385,83 @@ export class PlayerController {
       }
     });
 
+    this.domElement.style.touchAction = 'none';
+
     this.domElement.addEventListener('pointerdown', (e) => {
-      if (e.button === 0 || e.button === 2) {
+      if (e.pointerType === 'mouse' && e.button !== 0 && e.button !== 2) return;
+      this.activeCanvasPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      if (this.activeCanvasPointers.size === 1) {
         this.isPointerDragging = true;
+        this.activeLookPointerId = e.pointerId;
         this.lastPointerX = e.clientX;
         this.lastPointerY = e.clientY;
+        this.lastPinchDistance = null;
+      } else if (this.activeCanvasPointers.size === 2) {
+        const pts = Array.from(this.activeCanvasPointers.values());
+        this.lastPinchDistance = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        this.isPointerDragging = false;
+        this.activeLookPointerId = null;
       }
     });
 
     window.addEventListener('pointermove', (e) => {
-      if (!this.isPointerDragging) return;
+      if (!this.activeCanvasPointers.has(e.pointerId)) return;
+      this.activeCanvasPointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+      // Two-finger pinch-to-zoom on touch screens
+      if (this.activeCanvasPointers.size === 2 && this.movementEnabled) {
+        const pts = Array.from(this.activeCanvasPointers.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        if (this.lastPinchDistance !== null) {
+          const delta = this.lastPinchDistance - dist;
+          this.cameraDistance = THREE.MathUtils.clamp(
+            this.cameraDistance + delta * 0.025,
+            4.8,
+            16.5
+          );
+        }
+        this.lastPinchDistance = dist;
+        return;
+      }
+
+      if (!this.isPointerDragging || this.activeLookPointerId !== e.pointerId) return;
       const dx = e.clientX - this.lastPointerX;
       const dy = e.clientY - this.lastPointerY;
       this.lastPointerX = e.clientX;
       this.lastPointerY = e.clientY;
 
-      this.cameraYaw -= dx * 0.0055;
-      this.cameraPitch = THREE.MathUtils.clamp(this.cameraPitch + dy * 0.0045, 0.08, 1.15);
+      this.recenterTargetYaw = null;
+      this.recenterTargetPitch = null;
+      const touchBoost = e.pointerType === 'touch' ? 1.2 : 1.0;
+      this.cameraYaw -= dx * 0.0055 * this.cameraSensitivity * touchBoost;
+      this.cameraPitch = THREE.MathUtils.clamp(
+        this.cameraPitch + dy * 0.0045 * this.cameraSensitivity * touchBoost,
+        0.08,
+        1.15
+      );
     });
 
-    window.addEventListener('pointerup', () => {
-      this.isPointerDragging = false;
-    });
+    const releasePointer = (e: PointerEvent) => {
+      if (!this.activeCanvasPointers.has(e.pointerId)) return;
+      this.activeCanvasPointers.delete(e.pointerId);
+      if (this.activeCanvasPointers.size < 2) {
+        this.lastPinchDistance = null;
+      }
+      if (this.activeCanvasPointers.size === 1) {
+        const [remId, pt] = Array.from(this.activeCanvasPointers.entries())[0];
+        this.activeLookPointerId = remId;
+        this.lastPointerX = pt.x;
+        this.lastPointerY = pt.y;
+        this.isPointerDragging = true;
+      } else {
+        this.isPointerDragging = false;
+        this.activeLookPointerId = null;
+      }
+    };
+
+    window.addEventListener('pointerup', releasePointer);
+    window.addEventListener('pointercancel', releasePointer);
 
     this.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
 
@@ -421,8 +485,22 @@ export class PlayerController {
   }
 
   public rotateCameraByDelta(dx: number, dy: number): void {
-    this.cameraYaw -= dx * 0.0065;
-    this.cameraPitch = THREE.MathUtils.clamp(this.cameraPitch + dy * 0.005, 0.08, 1.15);
+    this.recenterTargetYaw = null;
+    this.recenterTargetPitch = null;
+    this.cameraYaw -= dx * 0.0065 * this.cameraSensitivity;
+    this.cameraPitch = THREE.MathUtils.clamp(
+      this.cameraPitch + dy * 0.005 * this.cameraSensitivity,
+      0.08,
+      1.15
+    );
+  }
+
+  /**
+   * Smoothly aligns the orbit camera directly behind the Traveler's facing direction (F key).
+   */
+  public recenterCameraBehindTraveler(): void {
+    this.recenterTargetYaw = this.yaw + Math.PI;
+    this.recenterTargetPitch = 0.25;
   }
 
   public setTouchSprint(active: boolean): void {
@@ -505,6 +583,11 @@ export class PlayerController {
 
     this.canResonanceGlide = state.unlockedAbilities.includes('resonance_glide');
     this.canHarmonicLeap = state.unlockedAbilities.includes('harmonic_leap');
+    this.cameraSensitivity = THREE.MathUtils.clamp(
+      state.controls?.cameraSensitivity ?? 1.0,
+      0.5,
+      1.8
+    );
 
     let inputX = this.touchMoveVector.x;
     let inputZ = this.touchMoveVector.y;
@@ -517,11 +600,13 @@ export class PlayerController {
       if (this.keysDown.has('KeyD')) inputX += 1;
 
       if (this.keysDown.has('ArrowLeft')) {
-        this.cameraYaw += clampedDt * 1.9;
+        this.recenterTargetYaw = null;
+        this.cameraYaw += clampedDt * 1.9 * this.cameraSensitivity;
         rotatedCam = true;
       }
       if (this.keysDown.has('ArrowRight')) {
-        this.cameraYaw -= clampedDt * 1.9;
+        this.recenterTargetYaw = null;
+        this.cameraYaw -= clampedDt * 1.9 * this.cameraSensitivity;
         rotatedCam = true;
       }
     } else {
@@ -734,6 +819,42 @@ export class PlayerController {
       this.echoTrailPositions[2] = this.echoGroup.position.z;
       const attr = this.echoTrailLine.geometry.attributes.position as THREE.BufferAttribute;
       attr.needsUpdate = true;
+    }
+
+    // Smooth F-key recenter OR optional gentle Auto-Follow Camera while walking
+    if (this.recenterTargetYaw !== null) {
+      let yawDiff = this.recenterTargetYaw - this.cameraYaw;
+      while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+      while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+      this.cameraYaw += yawDiff * (1 - Math.exp(-8.5 * clampedDt));
+      if (this.recenterTargetPitch !== null) {
+        this.cameraPitch = THREE.MathUtils.damp(
+          this.cameraPitch,
+          this.recenterTargetPitch,
+          8.5,
+          clampedDt
+        );
+      }
+      if (Math.abs(yawDiff) < 0.015) {
+        this.recenterTargetYaw = null;
+        this.recenterTargetPitch = null;
+      }
+    } else if (
+      (state.controls?.autoFollowCamera ?? true) &&
+      this.movementEnabled &&
+      !this.isPointerDragging &&
+      !this.keysDown.has('ArrowLeft') &&
+      !this.keysDown.has('ArrowRight') &&
+      Math.abs(inputX) > 0.25 &&
+      inputZ <= 0.15 &&
+      horizSpeed > 2.2
+    ) {
+      // Gently drift camera behind strafing/turning motion so newcomers feel effortless steering
+      const behindYaw = this.yaw + Math.PI;
+      let diff = behindYaw - this.cameraYaw;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      this.cameraYaw += diff * (1 - Math.exp(-1.35 * clampedDt));
     }
 
     // Update Third-Person Camera with exponential damping, dynamic FOV, and terrain clearance

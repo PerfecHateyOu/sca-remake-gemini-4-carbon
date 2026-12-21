@@ -9,6 +9,12 @@ import {
   resetSavedGame,
   saveGameToStorage,
 } from './core/saveSystem';
+import {
+  BEGINNING_BOSS_ID,
+  BEGINNING_BOSS_POSITION,
+  getActiveStoryObjective,
+  HOLLOW_MAESTRO_BOSS,
+} from './core/tutorialAndBoss';
 import { EmotionId, MelodyDef, RegionId } from './core/types';
 import {
   getRegionAtPosition,
@@ -40,6 +46,7 @@ class SoundCoreAdventureApp {
   private latestNearby: NearbyInteractable | null = null;
   private compassFocusPos: { x: number; z: number } | null = null;
   private lastRestoredSignature = '';
+  private wasMovementAllowed = true;
 
   constructor() {
     const canvasRoot = document.getElementById('canvas-root')!;
@@ -49,7 +56,10 @@ class SoundCoreAdventureApp {
     const existingSave = loadGameFromStorage();
     this.stateMgr = new GameStateManager(existingSave ?? createInitialGameState());
 
-    this.worldScene = new WorldScene(canvasRoot);
+    this.worldScene = new WorldScene(
+      canvasRoot,
+      this.stateMgr.getState().controls.graphicsQuality ?? 'auto'
+    );
     this.entities = new WorldEntities(this.worldScene.scene);
 
     this.player = new PlayerController(
@@ -59,8 +69,7 @@ class SoundCoreAdventureApp {
         onBoundaryNotice: (msg) => this.ui.showToast(msg),
         onJumpChime: (isDoubleLeap) => {
           if (this.stateMgr.getState().onboardingStep === 1) {
-            this.stateMgr.getState().onboardingStep = 2;
-            this.ui.renderCenterPrompts();
+            this.stateMgr.advanceOnboardingStep(2);
           }
           if (isDoubleLeap) {
             this.sound.playUiSound('confirm');
@@ -107,31 +116,39 @@ class SoundCoreAdventureApp {
       },
       onInteract: () => this.handleInteractNearby(),
       onPulse: () => this.handleHarmonicPulse(),
+      onRecenterCamera: () => this.player.recenterCameraBehindTraveler(),
     });
 
     this.ui = new UIManager(uiRoot, rippleLayer, this.stateMgr, this.sound, {
       onStartNewGame: () => {
         const fresh = createInitialGameState();
-        // Preserve user's current audio & accessibility choices when starting a new game
+        // Preserve user's current audio, accessibility & control choices when starting a new game
         fresh.audio = { ...this.stateMgr.getState().audio };
         fresh.accessibility = { ...this.stateMgr.getState().accessibility };
+        fresh.controls = { ...this.stateMgr.getState().controls };
         this.stateMgr.replaceState(fresh);
+        this.onboardingWalkAccum = 0;
+        this.entities.setBossShieldsVisible(HOLLOW_MAESTRO_BOSS.phases.length);
         this.player.clearHeldInputs();
         this.player.teleportTo(fresh.playerPosition.x, fresh.playerPosition.z);
         this.player.yaw = Math.PI * 1.25;
-        this.player.cameraYaw = 0.85; // Frame the Canopy Harp-Tree & Shrine ahead!
+        this.player.cameraYaw = 0.85; // Frame the Canopy Harp-Tree, Shrine, & Hollow Maestro ahead!
         this.player.cameraPitch = 0.22;
         this.player.snapCamera(this.worldScene.camera);
         this.compassFocusPos = null;
         this.refreshTerrainRestorationIfNeeded(true);
         saveGameToStorage(this.stateMgr.getState());
         this.sound.playRegionWelcomeChord(REGIONS[fresh.currentRegion].modeId);
-        this.ui.showRegionArrival(fresh.currentRegion);
       },
       onContinueGame: () => {
         const saved = loadGameFromStorage();
         if (saved) {
           this.stateMgr.replaceState(saved);
+          this.entities.setBossShieldsVisible(
+            saved.defeatedBosses.includes(BEGINNING_BOSS_ID)
+              ? 0
+              : HOLLOW_MAESTRO_BOSS.phases.length
+          );
           this.player.clearHeldInputs();
           this.player.teleportTo(saved.playerPosition.x, saved.playerPosition.z);
           this.player.yaw = saved.playerYaw;
@@ -148,6 +165,7 @@ class SoundCoreAdventureApp {
         resetSavedGame();
         const fresh = createInitialGameState();
         this.stateMgr.replaceState(fresh);
+        this.entities.setBossShieldsVisible(HOLLOW_MAESTRO_BOSS.phases.length);
         this.player.teleportTo(fresh.playerPosition.x, fresh.playerPosition.z);
         this.refreshTerrainRestorationIfNeeded(true);
       },
@@ -165,6 +183,9 @@ class SoundCoreAdventureApp {
         this.ui.renderHudAndStones();
         this.ui.showToast(`Sky shifted to ${nextPreset.label}.`, 2600);
         saveGameToStorage(st);
+      },
+      onRecenterCamera: () => {
+        this.player.recenterCameraBehindTraveler();
       },
       onFastTravelToWaystone: (regionId) => {
         const wp = REGIONS[regionId].waystonePos;
@@ -189,11 +210,33 @@ class SoundCoreAdventureApp {
         return next;
       },
       isTouchControlsVisible: () => this.touchControls.isVisible(),
+      onGraphicsQualityChange: (mode) => {
+        const prof = this.worldScene.applyGraphicsQuality(mode);
+        return prof.label;
+      },
+      getGraphicsQualityLabel: () => this.worldScene.getPerformanceProfile().label,
       onWorldSingMelody: (melody) => this.handleWorldSingMelody(melody),
       onPlayerStoneWorldRipple: (colorHex) => {
         this.entities.spawnWorldRipple(this.player.position, colorHex, 6.8);
         this.worldScene.triggerWorldResonance(this.player.position, colorHex, 0.85);
         this.player.pulseResonance(colorHex);
+      },
+      onBossPhaseBreak: (shieldsRemaining) => {
+        this.entities.setBossShieldsVisible(shieldsRemaining);
+        const bossPos = this.entities.getBeginningBossWorldPosition();
+        const burstColor = shieldsRemaining === 0 ? '#ffd166' : '#c792ff';
+        this.entities.spawnWorldRipple(bossPos, burstColor, shieldsRemaining === 0 ? 28 : 16);
+        this.worldScene.triggerWorldResonance(bossPos, burstColor, shieldsRemaining === 0 ? 1.85 : 1.3);
+      },
+      onBossDefeated: () => {
+        const { changes } = this.stateMgr.defeatBoss(
+          BEGINNING_BOSS_ID,
+          HOLLOW_MAESTRO_BOSS.xpReward
+        );
+        this.sound.playRegionWelcomeChord('major');
+        this.syncPlayerTransformIntoState();
+        saveGameToStorage(this.stateMgr.getState());
+        return { leveledUpTo: changes.leveledUpTo };
       },
     });
 
@@ -204,7 +247,7 @@ class SoundCoreAdventureApp {
 
     // Optional URL param ?autostart=1 to step directly into the world
     if (new URLSearchParams(window.location.search).get('autostart') === '1') {
-      this.ui.startFromTitle(false);
+      this.ui.startFromTitle(false, { skipPrologue: true });
     }
 
     this.worldScene.scheduleNextFrame(this.tick);
@@ -315,6 +358,20 @@ class SoundCoreAdventureApp {
         break;
       case 'conduit': {
         const regId = target.id as RegionId;
+        const st = this.stateMgr.getState();
+        // In Whispering Grove, once Shrine + Lina are ready, the Hollow Maestro guards the Harp-Tree!
+        if (
+          regId === 'whispering_grove' &&
+          !st.defeatedBosses.includes(BEGINNING_BOSS_ID) &&
+          this.stateMgr.canRestoreConduit('whispering_grove').ready
+        ) {
+          this.ui.showToast(
+            'The Hollow Maestro’s Hush seals the Canopy Harp-Tree—answer its 3-phase song first!',
+            4200
+          );
+          this.ui.openBossEncounter();
+          return;
+        }
         const res = this.stateMgr.restoreConduit(regId);
         if (!res.success) {
           this.sound.playUiSound('gentle_miss');
@@ -349,6 +406,9 @@ class SoundCoreAdventureApp {
         }
         break;
       }
+      case 'boss':
+        this.ui.openBossEncounter();
+        break;
       case 'core_aspect':
         this.ui.openCoreAspectDialogue(target.id as EmotionId);
         break;
@@ -383,16 +443,11 @@ class SoundCoreAdventureApp {
 
   private getEchoGuidanceTarget(): { x: number; z: number } | null {
     const st = this.stateMgr.getState();
-    if (st.onboardingStep <= 2) {
-      return REGIONAL_SHRINES.whispering_grove.position;
+    const obj = getActiveStoryObjective(st);
+    if (obj.isTutorial && obj.targetPos) {
+      return obj.targetPos;
     }
-    if (st.onboardingStep === 3) {
-      return WORLD_NPCS[0].position; // Lina
-    }
-    if (st.onboardingStep === 4) {
-      return REGIONAL_SHRINES.whispering_grove.conduitPosition;
-    }
-    return this.compassFocusPos;
+    return this.compassFocusPos ?? obj.targetPos;
   }
 
   private buildCompassTargets(): CompassTargetInput[] {
@@ -408,6 +463,21 @@ class SoundCoreAdventureApp {
         z: echoFocus.z,
         kind: 'focus',
         color: '#f7d277',
+      });
+    }
+
+    // Beginning Storyline Boss marker while in Whispering Grove and undefeated
+    if (
+      st.currentRegion === 'whispering_grove' &&
+      !st.defeatedBosses.includes(BEGINNING_BOSS_ID)
+    ) {
+      targets.push({
+        id: BEGINNING_BOSS_ID,
+        label: HOLLOW_MAESTRO_BOSS.name,
+        x: BEGINNING_BOSS_POSITION.x,
+        z: BEGINNING_BOSS_POSITION.z,
+        kind: 'silence',
+        color: '#c792ff',
       });
     }
 
@@ -499,7 +569,13 @@ class SoundCoreAdventureApp {
       st.timeOfDay = (st.timeOfDay + dt / 720) % 1;
     }
 
-    this.player.movementEnabled = this.ui.isMovementAllowed();
+    const movementAllowedNow = this.ui.isMovementAllowed();
+    if (this.wasMovementAllowed && !movementAllowedNow) {
+      this.player.clearHeldInputs();
+    }
+    this.wasMovementAllowed = movementAllowedNow;
+    this.player.movementEnabled = movementAllowedNow;
+    this.touchControls.setGameplayActive(this.ui.getActiveModal() === 'none');
 
     const entityFrame = this.entities.update(
       dt,
@@ -547,12 +623,11 @@ class SoundCoreAdventureApp {
       this.worldScene.applyTitleCameraTour(this.elapsedSeconds, st.accessibility.reduceMotion);
     }
 
-    // Advance organic step 0 onboarding after walking 9 meters
+    // Advance newcomer Lesson 1 after walking 6 meters into Whispering Grove
     if (inGame && st.onboardingStep === 0 && moveStats.movedDistance > 0) {
       this.onboardingWalkAccum += moveStats.movedDistance;
-      if (this.onboardingWalkAccum >= 9) {
-        st.onboardingStep = 1;
-        this.ui.renderCenterPrompts();
+      if (this.onboardingWalkAccum >= 6) {
+        this.stateMgr.advanceOnboardingStep(1);
       }
     }
 
@@ -592,6 +667,7 @@ class SoundCoreAdventureApp {
           this.player.yaw,
           this.buildCompassTargets()
         );
+        this.ui.updateObjectiveDistance(this.player.position.x, this.player.position.z);
       }
 
       this.sound.updateWorldAudio(dt, {

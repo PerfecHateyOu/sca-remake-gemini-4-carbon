@@ -368,9 +368,9 @@ button:disabled {
 .hud-compass {
   position: fixed;
   top: 14px;
-  left: 50%;
+  left: 44%;
   transform: translateX(-50%);
-  width: min(268px, 24vw);
+  width: min(214px, 18vw);
   height: 36px;
   pointer-events: none;
   background: linear-gradient(
@@ -513,6 +513,14 @@ button:disabled {
   transition: opacity 0.28s ease, transform 0.28s ease;
 }
 
+.hud-left-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(302px, 34vw);
+  pointer-events: none;
+}
+
 .hud-region-card {
   pointer-events: auto;
   background: var(--panel-bg);
@@ -590,20 +598,20 @@ button:disabled {
   display: flex;
   flex-wrap: wrap;
   justify-content: flex-end;
-  gap: 5px;
+  gap: 4px;
 }
 
 .hud-nav-btn {
   background: var(--panel-bg);
   border: 1px solid var(--border-warm);
   border-radius: var(--radius-sm);
-  padding: 6px 8px;
-  font-size: 11.5px;
+  padding: 5px 7px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--text-primary);
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
 }
 
 .hud-nav-btn:hover {
@@ -1114,6 +1122,14 @@ body[data-state='title'] .zen-restore-btn {
   accent-color: var(--accent-gold);
 }
 
+.quality-selector {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
 /* Touch Controls */
 .touch-layer {
   position: fixed;
@@ -1124,49 +1140,65 @@ body[data-state='title'] .zen-restore-btn {
 
 .touch-joystick-zone {
   position: fixed;
-  left: 18px;
-  bottom: 136px;
-  width: 112px;
-  height: 112px;
+  left: max(14px, env(safe-area-inset-left));
+  bottom: calc(122px + env(safe-area-inset-bottom));
+  width: 102px;
+  height: 102px;
   border-radius: 50%;
-  background: rgba(15, 23, 32, 0.55);
+  background: rgba(15, 23, 32, 0.56);
   border: 1.5px solid var(--border-warm);
   pointer-events: auto;
   touch-action: none;
   display: flex;
   align-items: center;
   justify-content: center;
+  box-shadow: 0 6px 18px rgba(4, 9, 16, 0.35);
 }
 
 .touch-joystick-knob {
-  width: 44px;
-  height: 44px;
+  width: 42px;
+  height: 42px;
   border-radius: 50%;
-  background: rgba(242, 193, 102, 0.65);
+  background: rgba(242, 193, 102, 0.68);
   border: 1.5px solid #fff2d4;
   pointer-events: none;
 }
 
 .touch-action-cluster {
   position: fixed;
-  right: 18px;
-  bottom: 136px;
+  right: max(14px, env(safe-area-inset-right));
+  bottom: calc(122px + env(safe-area-inset-bottom));
   display: grid;
   grid-template-columns: 1fr 1fr;
-  gap: 8px;
+  gap: 7px;
   pointer-events: auto;
 }
 
 .touch-action-btn {
-  min-width: 66px;
-  height: 46px;
+  min-width: 64px;
+  height: 42px;
   border-radius: 10px;
-  background: rgba(15, 23, 32, 0.78);
+  background: rgba(15, 23, 32, 0.8);
   border: 1.5px solid var(--border-warm);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text-primary);
   touch-action: manipulation;
+  padding: 0 8px;
+}
+
+.touch-action-btn.touch-recenter-btn {
+  grid-column: span 2;
+  height: 32px;
+  font-size: 11px;
+  color: var(--accent-gold-bright);
+  background: rgba(15, 23, 32, 0.66);
+  border-color: rgba(242, 193, 102, 0.32);
+}
+
+.touch-action-btn.touch-interact-btn {
+  border-color: rgba(105, 216, 209, 0.58);
+  background: rgba(16, 36, 44, 0.84);
 }
 
 .touch-action-btn.active {
@@ -1174,15 +1206,422 @@ body[data-state='title'] .zen-restore-btn {
   border-color: var(--accent-gold);
 }
 
-@media (max-width: 1040px) {
+body.touch-ui-active .interact-prompt {
+  bottom: calc(262px + env(safe-area-inset-bottom));
+}
+
+body.hud-zen .touch-layer {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* =========================================================================
+   Docked Newcomer Tutorial & Story Objective Tracker (Left HUD Column)
+   ========================================================================= */
+.hud-story-tracker {
+  pointer-events: auto;
+  background: rgba(11, 20, 30, 0.86);
+  border: 1px solid rgba(105, 216, 209, 0.34);
+  border-left: 3px solid var(--accent-teal);
+  border-radius: var(--radius-md);
+  padding: 9px 12px;
+  box-shadow: var(--shadow-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hud-story-tracker.boss-step {
+  border-color: rgba(199, 146, 255, 0.45);
+  border-left-color: #c792ff;
+  background: rgba(18, 13, 30, 0.88);
+}
+
+.hud-story-tracker.story-mode {
+  border-color: rgba(242, 193, 102, 0.34);
+  border-left-color: var(--accent-gold);
+}
+
+.hud-tracker-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hud-tracker-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--accent-teal);
+}
+
+.hud-story-tracker.boss-step .hud-tracker-badge {
+  color: #d6b2ff;
+}
+
+.hud-story-tracker.story-mode .hud-tracker-badge {
+  color: var(--accent-gold);
+}
+
+.hud-tracker-meta-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hud-tracker-dist {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent-gold-bright);
+}
+
+.hud-tracker-collapse {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(235, 211, 168, 0.2);
+  border-radius: 4px;
+  padding: 1px 6px;
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+
+.hud-tracker-collapse:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text-primary);
+}
+
+.hud-tracker-title {
+  font-family: var(--font-serif);
+  font-size: 14.5px;
+  font-weight: 600;
+  color: #fff8ea;
+  line-height: 1.25;
+}
+
+.hud-tracker-desc {
+  font-size: 12px;
+  line-height: 1.42;
+  color: var(--text-secondary);
+}
+
+.hud-tracker-story {
+  font-size: 11.5px;
+  line-height: 1.38;
+  color: rgba(212, 238, 236, 0.82);
+  font-style: italic;
+}
+
+.hud-tracker-controls {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.38;
+  color: var(--accent-gold-bright);
+  background: rgba(255, 248, 234, 0.055);
+  border: 1px solid rgba(235, 211, 168, 0.16);
+  border-radius: 5px;
+  padding: 4px 7px;
+}
+
+.hud-tracker-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.hud-tracker-links {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hud-tracker-link {
+  background: transparent;
+  border: none;
+  padding: 0;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.hud-tracker-link:hover {
+  color: var(--accent-gold-bright);
+}
+
+/* =========================================================================
+   Illustrated 3-Beat Story Prologue Modal
+   ========================================================================= */
+.prologue-panel {
+  width: min(680px, 94vw);
+  text-align: center;
+  background: linear-gradient(180deg, rgba(16, 25, 37, 0.96), rgba(11, 17, 26, 0.97));
+  border: 1px solid rgba(242, 193, 102, 0.42);
+  padding: 28px 30px 24px;
+}
+
+.prologue-emblem {
+  width: 82px;
+  height: 82px;
+  margin: 0 auto 14px;
+  display: block;
+  filter: drop-shadow(0 0 22px rgba(242, 193, 102, 0.28));
+}
+
+.prologue-chapter-tag {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--accent-gold);
+  margin-bottom: 6px;
+}
+
+.prologue-title {
+  font-family: var(--font-serif);
+  font-size: clamp(24px, 3.2vw, 32px);
+  font-weight: 600;
+  color: #fff8ea;
+  margin: 0 0 12px;
+  line-height: 1.15;
+}
+
+.prologue-body {
+  font-size: 15px;
+  line-height: 1.66;
+  color: #e2d8c5;
+  max-width: 560px;
+  margin: 0 auto 16px;
+}
+
+.prologue-callout {
+  background: rgba(105, 216, 209, 0.1);
+  border: 1px solid rgba(105, 216, 209, 0.34);
+  border-radius: var(--radius-md);
+  padding: 10px 14px;
+  font-size: 13px;
+  line-height: 1.48;
+  color: #daf8f5;
+  max-width: 560px;
+  margin: 0 auto 20px;
+}
+
+.prologue-dots {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-bottom: 18px;
+}
+
+.prologue-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: rgba(235, 211, 168, 0.24);
+  border: none;
+  padding: 0;
+}
+
+.prologue-dot.active {
+  width: 24px;
+  border-radius: 4px;
+  background: var(--accent-gold);
+}
+
+.prologue-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+/* =========================================================================
+   Beginning Storyline Boss Modal (The Hollow Maestro)
+   ========================================================================= */
+.boss-panel {
+  border-color: rgba(199, 146, 255, 0.52);
+  background: linear-gradient(180deg, rgba(22, 16, 36, 0.96), rgba(13, 15, 27, 0.97));
+  box-shadow: 0 20px 54px rgba(8, 4, 18, 0.72), 0 0 0 1px rgba(199, 146, 255, 0.16);
+}
+
+.boss-panel.victory {
+  border-color: rgba(242, 193, 102, 0.68);
+  background: linear-gradient(180deg, rgba(24, 29, 40, 0.96), rgba(14, 21, 30, 0.97));
+}
+
+.boss-badge {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  padding: 3px 9px;
+  border-radius: 4px;
+  background: rgba(199, 146, 255, 0.18);
+  border: 1px solid rgba(199, 146, 255, 0.48);
+  color: #e4c8ff;
+  margin-bottom: 5px;
+}
+
+.boss-shields-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(199, 146, 255, 0.24);
+  border-radius: var(--radius-md);
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.boss-phase-label {
+  font-family: var(--font-serif);
+  font-size: 15px;
+  font-weight: 600;
+  color: #f4e6ff;
+}
+
+.boss-shield-pips {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.boss-shield-pip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border: 1px solid rgba(199, 146, 255, 0.48);
+  background: rgba(155, 89, 255, 0.22);
+  color: #f2e4ff;
+}
+
+.boss-shield-pip.shattered {
+  border-color: rgba(87, 196, 120, 0.45);
+  background: rgba(87, 196, 120, 0.14);
+  color: #aef0bf;
+  text-decoration: line-through;
+}
+
+.boss-story-box {
+  background: rgba(12, 10, 22, 0.55);
+  border: 1px solid rgba(199, 146, 255, 0.22);
+  border-left: 3px solid #c792ff;
+  border-radius: var(--radius-sm);
+  padding: 10px 14px;
+  font-size: 13.5px;
+  line-height: 1.52;
+  color: #e8def5;
+  margin-bottom: 10px;
+}
+
+.boss-victory-box {
+  text-align: center;
+  padding: 10px 6px 4px;
+}
+
+.boss-victory-reward {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 16px;
+  border-radius: var(--radius-md);
+  background: rgba(242, 193, 102, 0.16);
+  border: 1px solid rgba(242, 193, 102, 0.5);
+  color: #fff3d1;
+  font-size: 13px;
+  font-weight: 600;
+  margin: 12px 0 18px;
+}
+
+/* =========================================================================
+   Controls & Story Chronicle Guide Modal (K Key)
+   ========================================================================= */
+.guide-controls-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.guide-key-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  font-size: 12.5px;
+}
+
+.guide-key-row:last-child {
+  border-bottom: none;
+}
+
+.guide-key-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(242, 193, 102, 0.16);
+  border: 1px solid rgba(242, 193, 102, 0.32);
+  color: var(--accent-gold-bright);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.story-act-list {
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.story-act-card {
+  background: var(--panel-soft);
+  border: 1px solid rgba(235, 211, 168, 0.18);
+  border-left: 3px solid var(--accent-gold);
+  border-radius: var(--radius-md);
+  padding: 13px 15px;
+}
+
+.story-act-card.done {
+  border-left-color: var(--accent-emerald);
+  background: rgba(87, 196, 120, 0.08);
+}
+
+@media (max-width: 1180px) {
   .hud-compass {
+    display: none !important;
+  }
+}
+
+@media (pointer: coarse) {
+  .kbd-tag {
     display: none;
   }
 }
 
 @media (max-width: 720px) {
+  .kbd-tag {
+    display: none;
+  }
   .title-screen {
-    padding: 24px 20px 18px;
+    padding: 24px 18px calc(18px + env(safe-area-inset-bottom));
     background: linear-gradient(
       180deg,
       rgba(7, 13, 21, 0.25) 0%,
@@ -1192,7 +1631,132 @@ body[data-state='title'] .zen-restore-btn {
   }
   .title-stage {
     margin-top: auto;
-    margin-bottom: 18px;
+    margin-bottom: 16px;
+  }
+  .title-footer-hint {
+    display: none;
+  }
+  .hud-top {
+    top: max(10px, env(safe-area-inset-top));
+    left: 10px;
+    right: 10px;
+    gap: 8px;
+  }
+  .hud-left-stack {
+    max-width: 194px;
+    gap: 6px;
+  }
+  .hud-region-card {
+    min-width: 0;
+    padding: 7px 10px;
+  }
+  .hud-region-name {
+    font-size: 14px;
+  }
+  .hud-sky-btn {
+    font-size: 10.5px;
+  }
+  .hud-progress-row {
+    font-size: 10.5px;
+    gap: 6px;
+    margin-top: 4px;
+  }
+  .hud-nav-buttons {
+    max-width: 168px;
+    gap: 4px;
+  }
+  .hud-nav-btn {
+    padding: 5px 7px;
+    font-size: 10.5px;
+  }
+  .hud-story-tracker {
+    padding: 7px 9px;
+    gap: 4px;
+  }
+  .hud-tracker-title {
+    font-size: 12.5px;
+  }
+  .hud-tracker-desc,
+  .hud-tracker-story {
+    font-size: 11px;
+  }
+  .hud-center-prompts {
+    top: 120px;
+    max-width: 92vw;
+  }
+  .stone-dock {
+    bottom: max(8px, env(safe-area-inset-bottom));
+    padding: 6px 8px 7px;
+    gap: 4px;
+    width: min(96vw, 420px);
+  }
+  .stone-dock-toolbar {
+    font-size: 10px;
+    gap: 4px;
+    flex-wrap: nowrap;
+    overflow: hidden;
+  }
+  .stone-dock-toolbar > span {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #btn-perform-toggle {
+    display: none;
+  }
+  .stone-toolbar-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .stone-dock-toolbar .pill-toggle {
+    padding: 2px 6px;
+    font-size: 10px;
+    white-space: nowrap;
+  }
+  .stones-row {
+    gap: 4px;
+    justify-content: space-between;
+  }
+  .stone-btn {
+    width: calc((96vw - 46px) / 7);
+    max-width: 48px;
+    min-width: 38px;
+    height: 48px;
+    padding: 4px 2px;
+  }
+  .stone-key-hint {
+    font-size: 9px;
+  }
+  .touch-joystick-zone {
+    width: 92px;
+    height: 92px;
+    bottom: calc(114px + env(safe-area-inset-bottom));
+    left: 10px;
+  }
+  .touch-joystick-knob {
+    width: 38px;
+    height: 38px;
+  }
+  .touch-action-cluster {
+    bottom: calc(114px + env(safe-area-inset-bottom));
+    right: 10px;
+    gap: 6px;
+  }
+  .touch-action-btn {
+    min-width: 58px;
+    height: 36px;
+    font-size: 11px;
+  }
+  .touch-action-btn.touch-recenter-btn {
+    height: 26px;
+    font-size: 10px;
+  }
+  body.touch-ui-active .interact-prompt {
+    bottom: calc(246px + env(safe-area-inset-bottom));
+    padding: 7px 12px;
+    max-width: 90vw;
   }
   .map-layout {
     grid-template-columns: 1fr;
@@ -1200,15 +1764,16 @@ body[data-state='title'] .zen-restore-btn {
   .form-row {
     grid-template-columns: 1fr;
   }
-  .stone-btn {
-    width: 44px;
-    height: 54px;
+  .setting-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
   }
-  .stones-row {
-    gap: 5px;
+  .setting-row input[type='range'] {
+    width: 100%;
   }
-  .hud-region-card {
-    min-width: 180px;
-    padding: 8px 11px;
+  .quality-selector {
+    width: 100%;
+    justify-content: flex-start;
   }
 }

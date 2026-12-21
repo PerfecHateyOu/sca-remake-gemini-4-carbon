@@ -24,7 +24,16 @@ import { ALL_REGION_IDS, REGIONS } from '../core/regions';
 import { hasSavedGame, loadGameFromStorage } from '../core/saveSystem';
 import { getStoneDef, keyToStoneId, RESONANCE_STONES } from '../core/stones';
 import {
+  BEGINNING_BOSS_ID,
+  BeginningBossSession,
+  CONTROLS_REFERENCE,
+  getActiveStoryObjective,
+  HOLLOW_MAESTRO_BOSS,
+  STORY_PROLOGUE_BEATS,
+} from '../core/tutorialAndBoss';
+import {
   EmotionId,
+  GraphicsQualityMode,
   MelodyDef,
   MusicalModeId,
   RegionId,
@@ -44,12 +53,15 @@ import { NearbyInteractable } from '../world/WorldEntities';
 
 export type ActiveModalKind =
   | 'title'
+  | 'prologue'
   | 'none'
   | 'encounter'
+  | 'boss'
   | 'dialogue'
   | 'map'
   | 'journal'
   | 'codex'
+  | 'guide'
   | 'pause'
   | 'ending';
 
@@ -61,12 +73,17 @@ export interface UIActions {
   onInteractNearby: () => void;
   onTriggerPulse: () => void;
   onCycleTimeOfDay: () => void;
+  onRecenterCamera: () => void;
   onFastTravelToWaystone: (regionId: RegionId) => void;
   onSetCompassFocus: (pos: { x: number; z: number } | null, label?: string) => void;
   onToggleTouchControls: () => boolean;
   isTouchControlsVisible: () => boolean;
+  onGraphicsQualityChange: (mode: GraphicsQualityMode) => string;
+  getGraphicsQualityLabel: () => string;
   onWorldSingMelody: (melody: MelodyDef) => void;
   onPlayerStoneWorldRipple: (colorHex: string) => void;
+  onBossPhaseBreak: (shieldsRemaining: number) => void;
+  onBossDefeated: () => { leveledUpTo?: number };
 }
 
 export function renderStoneShapeSvg(shape: StoneShape, color: string, size: number = 26): string {
@@ -139,8 +156,16 @@ export class UIManager {
   // Sub-tabs & working drafts
   private journalTab: 'quests' | 'progression' | 'memories' = 'quests';
   private codexTab: 'codex' | 'compose' = 'codex';
+  private guideTab: 'controls' | 'story' = 'controls';
   private selectedMapRegion: RegionId = 'whispering_grove';
   private confirmResetArmed = false;
+
+  // Story Prologue & Tutorial Tracker state (starts compact on mobile screens so 3D vista stays wide open)
+  private prologueBeatIndex = 0;
+  private prologueOpenedFromReplay = false;
+  private trackerCollapsed = typeof window !== 'undefined' && window.innerWidth < 760;
+  private userToggledTracker = false;
+  private tutorialStoneNotesPlayed = 0;
 
   // Compose Studio draft state
   private composeNotes: StoneId[] = [];
@@ -153,6 +178,9 @@ export class UIManager {
   // Active musical contexts
   private encounterCtx: EncounterContext | null = null;
   private dialogueCtx: DialogueContext | null = null;
+  private bossSession: BeginningBossSession | null = null;
+  private bossVictoryInfo: { leveledUpTo?: number } | null = null;
+  private bossPhaseTimerId: number | null = null;
   private cancelSequencePlayback: (() => void) | null = null;
   private freePlayBuffer: StoneId[] = [];
   private toastMessage: string | null = null;
@@ -222,13 +250,22 @@ export class UIManager {
     this.stateMgr.subscribe(() => {
       this.syncBodyAccessibilityClasses();
       this.renderHudAndStones();
-      if (this.modal !== 'none' && this.modal !== 'encounter') {
+      if (this.modal !== 'none' && this.modal !== 'encounter' && this.modal !== 'boss') {
         this.renderModal();
       }
     });
 
     this.syncBodyAccessibilityClasses();
     this.bindGlobalKeyboard();
+    window.addEventListener('resize', () => {
+      if (!this.userToggledTracker) {
+        const shouldCollapse = window.innerWidth < 760;
+        if (shouldCollapse !== this.trackerCollapsed) {
+          this.trackerCollapsed = shouldCollapse;
+          this.renderHudAndStones();
+        }
+      }
+    });
     this.renderAll();
   }
 
@@ -240,19 +277,52 @@ export class UIManager {
     return this.modal === 'none' && !this.performKeysActive;
   }
 
-  public startFromTitle(useContinue: boolean): void {
+  public startFromTitle(
+    useContinue: boolean,
+    options: { skipPrologue?: boolean } = {}
+  ): void {
     this.sound.unlockAndInit();
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
     if (useContinue && hasSavedGame()) {
       this.actions.onContinueGame();
-    } else {
-      this.actions.onStartNewGame();
+      this.modal = 'none';
+      this.syncBodyState();
+      this.renderAll();
+      return;
     }
-    this.modal = 'none';
+
+    this.tutorialStoneNotesPlayed = 0;
+    this.actions.onStartNewGame();
+    if (!options.skipPrologue && !this.stateMgr.getState().storyPrologueSeen) {
+      this.prologueBeatIndex = 0;
+      this.prologueOpenedFromReplay = false;
+      this.modal = 'prologue';
+    } else {
+      this.stateMgr.markStoryPrologueSeen();
+      this.modal = 'none';
+      this.showRegionArrival(this.stateMgr.getState().currentRegion);
+    }
     this.syncBodyState();
     this.renderAll();
+  }
+
+  public openPrologueReplay(): void {
+    this.prologueBeatIndex = 0;
+    this.prologueOpenedFromReplay = true;
+    this.openModal('prologue');
+  }
+
+  private finishPrologue(): void {
+    this.stateMgr.markStoryPrologueSeen();
+    this.actions.onSaveNow();
+    const wasReplay = this.prologueOpenedFromReplay;
+    this.prologueOpenedFromReplay = false;
+    this.closeModal();
+    if (!wasReplay) {
+      this.showRegionArrival(this.stateMgr.getState().currentRegion);
+    }
   }
 
   public toggleZenMode(): void {
@@ -348,6 +418,19 @@ export class UIManager {
     this.compassTrack.innerHTML = html;
   }
 
+  public updateObjectiveDistance(playerX: number, playerZ: number): void {
+    if (this.modal !== 'none') return;
+    const distEl = this.hudContainer.querySelector('#hud-tracker-dist');
+    if (!distEl) return;
+    const obj = getActiveStoryObjective(this.stateMgr.getState());
+    if (!obj.targetPos) {
+      distEl.textContent = '';
+      return;
+    }
+    const meters = Math.round(Math.hypot(obj.targetPos.x - playerX, obj.targetPos.z - playerZ));
+    distEl.textContent = meters <= 5 ? 'Here' : `${meters}m`;
+  }
+
   private syncBodyState(): void {
     const stateValue =
       this.modal === 'title'
@@ -358,6 +441,10 @@ export class UIManager {
         ? 'ending'
         : 'playing';
     document.body.dataset.state = stateValue;
+    document.body.classList.toggle(
+      'touch-ui-active',
+      this.modal === 'none' && this.actions.isTouchControlsVisible()
+    );
   }
 
   private syncBodyAccessibilityClasses(): void {
@@ -452,6 +539,32 @@ export class UIManager {
         return;
       }
 
+      if (this.modal === 'prologue') {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          this.finishPrologue();
+          return;
+        }
+        if ((e.key === 'Enter' || e.code === 'Space' || e.key === 'ArrowRight') && !e.repeat) {
+          e.preventDefault();
+          if (this.prologueBeatIndex < STORY_PROLOGUE_BEATS.length - 1) {
+            this.prologueBeatIndex += 1;
+            this.sound.playUiSound('tab');
+            this.renderModal();
+          } else {
+            this.finishPrologue();
+          }
+          return;
+        }
+        if (e.key === 'ArrowLeft' && !e.repeat && this.prologueBeatIndex > 0) {
+          e.preventDefault();
+          this.prologueBeatIndex -= 1;
+          this.sound.playUiSound('tab');
+          this.renderModal();
+        }
+        return;
+      }
+
       // Escape closes active modal or toggles Pause/Settings
       if (e.key === 'Escape') {
         e.preventDefault();
@@ -463,21 +576,31 @@ export class UIManager {
         return;
       }
 
-      // Space replays melody during encounters OR continues/replays dialogue!
-      if (e.code === 'Space' && (this.modal === 'encounter' || this.modal === 'dialogue')) {
+      // Space replays melody during encounters/boss OR continues/replays dialogue!
+      if (
+        e.code === 'Space' &&
+        (this.modal === 'encounter' || this.modal === 'boss' || this.modal === 'dialogue')
+      ) {
         e.preventDefault();
         if (this.modal === 'encounter') {
           this.replayEncounterTargetMelody();
+        } else if (this.modal === 'boss') {
+          if (this.bossVictoryInfo) {
+            this.closeModal();
+          } else {
+            this.replayBossPhaseMelody();
+          }
         } else if (this.modal === 'dialogue') {
           this.handleDialogueSpaceAction();
         }
         return;
       }
 
-      // Stone keys: 1-7 ALWAYS play stones; A S D F G H J play stones whenever in Perform Mode, Encounter, Dialogue, or Compose Studio!
+      // Stone keys: 1-7 ALWAYS play stones; A S D F G H J play stones whenever in Perform Mode, Encounter, Boss, Dialogue, or Compose Studio!
       const allowLetters =
         this.performKeysActive ||
         this.modal === 'encounter' ||
+        this.modal === 'boss' ||
         this.modal === 'dialogue' ||
         (this.modal === 'codex' && this.codexTab === 'compose');
 
@@ -485,7 +608,6 @@ export class UIManager {
       const isGHJ = ['g', 'h', 'j', 'G', 'H', 'J'].includes(e.key);
       const stoneId = keyToStoneId(e.key, allowLetters || (this.modal === 'none' && isGHJ));
       if (stoneId !== null && !e.repeat) {
-        // Do not intercept Enter on a focused stone button (click handler handles it cleanly)
         e.preventDefault();
         this.handlePlayerStoneInput(stoneId);
         return;
@@ -493,11 +615,17 @@ export class UIManager {
 
       if (e.repeat) return;
 
-      // Global shortcuts when not in encounter/dialogue
+      // Global shortcuts when not in encounter/dialogue/boss
       const upper = e.key.toUpperCase();
       if (upper === 'E' && this.modal === 'none') {
         e.preventDefault();
         this.actions.onInteractNearby();
+        return;
+      }
+      if (upper === 'F' && this.modal === 'none' && !allowLetters) {
+        e.preventDefault();
+        this.actions.onRecenterCamera();
+        this.sound.playUiSound('tab');
         return;
       }
       if (upper === 'R' && this.modal === 'none') {
@@ -515,6 +643,11 @@ export class UIManager {
       if (upper === 'Q' && this.modal === 'none') {
         e.preventDefault();
         this.actions.onTriggerPulse();
+        return;
+      }
+      if (upper === 'K') {
+        e.preventDefault();
+        this.toggleModal('guide');
         return;
       }
       if (upper === 'M') {
@@ -551,6 +684,10 @@ export class UIManager {
 
   public openModal(kind: ActiveModalKind): void {
     this.stopSequencePlayback();
+    if (this.bossPhaseTimerId !== null) {
+      window.clearTimeout(this.bossPhaseTimerId);
+      this.bossPhaseTimerId = null;
+    }
     this.confirmResetArmed = false;
     this.modal = kind;
     this.syncBodyState();
@@ -565,8 +702,14 @@ export class UIManager {
 
   public closeModal(): void {
     this.stopSequencePlayback();
+    if (this.bossPhaseTimerId !== null) {
+      window.clearTimeout(this.bossPhaseTimerId);
+      this.bossPhaseTimerId = null;
+    }
     this.encounterCtx = null;
     this.dialogueCtx = null;
+    this.bossSession = null;
+    this.bossVictoryInfo = null;
     this.confirmResetArmed = false;
     this.modal = 'none';
     this.syncBodyState();
@@ -574,7 +717,7 @@ export class UIManager {
     this.renderAll();
   }
 
-  private toggleModal(kind: 'map' | 'journal' | 'codex' | 'pause'): void {
+  private toggleModal(kind: 'map' | 'journal' | 'codex' | 'guide' | 'pause'): void {
     if (this.modal === kind) {
       this.closeModal();
     } else {
@@ -606,6 +749,9 @@ export class UIManager {
     if (this.encounterCtx) {
       this.encounterCtx.judge.setGuidingLight(st.accessibility.guidingLight);
     }
+    if (this.bossSession) {
+      this.bossSession.setGuidingLight(st.accessibility.guidingLight);
+    }
     this.actions.onSaveNow();
     this.renderHudAndStones();
     if (this.modal !== 'none') {
@@ -620,16 +766,21 @@ export class UIManager {
     const state = this.stateMgr.getState();
     const stoneDef = getStoneDef(stoneId);
 
-    // Advance early onboarding step when first playing a stone!
-    if (state.onboardingStep === 1) {
-      state.onboardingStep = 2;
-      this.renderCenterPrompts();
+    // Advance newcomer Lesson 2 after ringing 3 Resonance Stone notes!
+    if (state.onboardingStep === 1 && this.modal === 'none') {
+      this.tutorialStoneNotesPlayed += 1;
+      if (this.tutorialStoneNotesPlayed >= 3) {
+        this.stateMgr.advanceOnboardingStep(2);
+        this.showToast('Your instrument rings across the meadow! Now follow Echo to the Shrine of Sunlit Buds.', 4200);
+      }
     }
 
     // Determine active musical mode
     let activeMode: MusicalModeId = REGIONS[state.currentRegion].modeId;
     if (this.encounterCtx) {
       activeMode = this.encounterCtx.modeId;
+    } else if (this.modal === 'boss' && this.bossSession) {
+      activeMode = HOLLOW_MAESTRO_BOSS.modeId;
     } else if (this.modal === 'codex' && this.codexTab === 'compose') {
       activeMode = this.composeMode;
     }
@@ -637,6 +788,50 @@ export class UIManager {
     this.sound.setEquippedInstrument(state.equippedInstrument);
     this.sound.playStone(stoneId, activeMode, { source: 'player' });
     this.actions.onPlayerStoneWorldRipple(stoneDef.color);
+
+    // 0. Beginning Storyline Boss Battle (The Hollow Maestro — 3 Phases!)
+    if (this.modal === 'boss' && this.bossSession) {
+      if (this.bossVictoryInfo) return;
+      const res = this.bossSession.submitStone(stoneId);
+      if (!res.accepted) {
+        this.sound.playUiSound('gentle_miss');
+        this.renderHudAndStones();
+        this.renderModal();
+        return;
+      }
+
+      if (res.bossDefeated) {
+        this.sound.playUiSound('restore_bloom');
+        this.triggerHarmonyScreenBloom();
+        this.actions.onBossPhaseBreak(0);
+        this.bossVictoryInfo = this.actions.onBossDefeated();
+        this.renderHudAndStones();
+        this.renderModal();
+        return;
+      }
+
+      if (res.phaseCleared) {
+        this.sound.playUiSound('restore_bloom');
+        this.triggerHarmonyScreenBloom();
+        this.actions.onBossPhaseBreak(res.snapshot.shieldsRemaining);
+        this.renderHudAndStones();
+        this.renderModal();
+        if (this.bossPhaseTimerId !== null) {
+          window.clearTimeout(this.bossPhaseTimerId);
+        }
+        this.bossPhaseTimerId = window.setTimeout(() => {
+          this.bossPhaseTimerId = null;
+          if (this.modal === 'boss' && this.bossSession && !this.bossVictoryInfo) {
+            this.replayBossPhaseMelody();
+          }
+        }, 850);
+        return;
+      }
+
+      this.renderHudAndStones();
+      this.renderModal();
+      return;
+    }
 
     // 1. Active Encounter Judging (Shrine / Silence / Optional Ear-Training Trial)
     if (this.modal === 'encounter' && this.encounterCtx) {
@@ -822,6 +1017,33 @@ export class UIManager {
     );
   }
 
+  public openBossEncounter(): void {
+    const state = this.stateMgr.getState();
+    this.bossSession = new BeginningBossSession(
+      HOLLOW_MAESTRO_BOSS,
+      state.accessibility.guidingLight
+    );
+    this.bossVictoryInfo = null;
+    this.actions.onBossPhaseBreak(HOLLOW_MAESTRO_BOSS.phases.length);
+    this.openModal('boss');
+    this.replayBossPhaseMelody();
+  }
+
+  private replayBossPhaseMelody(): void {
+    if (!this.bossSession) return;
+    this.stopSequencePlayback();
+    const snap = this.bossSession.getSnapshot();
+    this.cancelSequencePlayback = this.sound.playMelodySequence(
+      snap.currentPhase.notes,
+      snap.modeId,
+      {
+        source: 'shrine',
+        stepMs: 370,
+        hideStoneSlotFlash: false,
+      }
+    );
+  }
+
   public openNpcDialogue(npcId: string): void {
     const npc = WORLD_NPCS.find((n) => n.id === npcId);
     if (!npc) return;
@@ -945,7 +1167,7 @@ export class UIManager {
   }
 
   public renderHudAndStones(): void {
-    if (this.modal === 'title') {
+    if (this.modal === 'title' || this.modal === 'prologue') {
       this.hudContainer.innerHTML = '';
       this.compassBar.style.display = 'none';
       this.stoneDock.style.display = 'none';
@@ -957,31 +1179,85 @@ export class UIManager {
     const restPct = this.stateMgr.getRegionRestoration(state.currentRegion);
     const xpInfo = getXpProgressForLevel(state.xp);
     const todLabel = computeCelestialState(state.timeOfDay).periodLabel;
+    const activeObj = getActiveStoryObjective(state);
+    const trackerClass = activeObj.isTutorial
+      ? activeObj.stepIndex === 4
+        ? 'boss-step'
+        : ''
+      : 'story-mode';
+    const stepPct = Math.round(
+      ((activeObj.isTutorial ? activeObj.stepIndex + 1 : activeObj.stepIndex) /
+        Math.max(1, activeObj.totalSteps)) *
+        100
+    );
 
     this.hudContainer.innerHTML = `
       <header class="hud-top">
-        <div class="hud-region-card">
-          <div class="hud-region-header">
-            <span class="hud-region-name">${reg.name}</span>
-            <button type="button" class="hud-sky-btn" id="hud-btn-sky" title="Shift Sky Phase (Press T)">
-              ${reg.emotionLabel} · ${todLabel} <span class="kbd-tag">T</span>
-            </button>
+        <div class="hud-left-stack">
+          <div class="hud-region-card">
+            <div class="hud-region-header">
+              <span class="hud-region-name">${reg.name}</span>
+              <button type="button" class="hud-sky-btn" id="hud-btn-sky" title="Shift Sky Phase (Press T)">
+                ${reg.emotionLabel} · ${todLabel} <span class="kbd-tag">T</span>
+              </button>
+            </div>
+            <div class="hud-progress-row">
+              <span>Harmony</span>
+              <div class="progress-track"><div class="progress-fill" style="width:${restPct}%"></div></div>
+              <span>${restPct}%</span>
+            </div>
+            <div class="hud-progress-row">
+              <span>Lv.${xpInfo.level}</span>
+              <div class="progress-track"><div class="progress-fill gold" style="width:${Math.round(
+                xpInfo.progress01 * 100
+              )}%"></div></div>
+              <span>${state.xp} XP</span>
+            </div>
           </div>
-          <div class="hud-progress-row">
-            <span>Harmony</span>
-            <div class="progress-track"><div class="progress-fill" style="width:${restPct}%"></div></div>
-            <span>${restPct}%</span>
-          </div>
-          <div class="hud-progress-row">
-            <span>Lv.${xpInfo.level}</span>
-            <div class="progress-track"><div class="progress-fill gold" style="width:${Math.round(
-              xpInfo.progress01 * 100
-            )}%"></div></div>
-            <span>${state.xp} XP</span>
-          </div>
+
+          <section class="hud-story-tracker ${trackerClass}" aria-label="Story & Newcomer Guide">
+            <div class="hud-tracker-top">
+              <span class="hud-tracker-badge">${activeObj.badge}</span>
+              <span class="hud-tracker-meta-right">
+                <span class="hud-tracker-dist" id="hud-tracker-dist"></span>
+                <button type="button" class="hud-tracker-collapse" id="hud-btn-tracker-toggle" title="${
+                  this.trackerCollapsed ? 'Expand Guide' : 'Minimize Guide'
+                }">
+                  ${this.trackerCollapsed ? '+' : '–'}
+                </button>
+              </span>
+            </div>
+            <div class="hud-tracker-title">${activeObj.title}</div>
+            ${
+              this.trackerCollapsed
+                ? ''
+                : `
+              <div class="hud-tracker-desc">${activeObj.objective}</div>
+              <div class="hud-tracker-story">${activeObj.storyContext}</div>
+              <div class="hud-tracker-controls">${activeObj.controlHint}</div>
+              <div class="hud-tracker-footer">
+                <div class="progress-track" style="max-width:110px;">
+                  <div class="progress-fill ${activeObj.isTutorial ? '' : 'gold'}" style="width:${Math.min(
+                    100,
+                    stepPct
+                  )}%"></div>
+                </div>
+                <div class="hud-tracker-links">
+                  <button type="button" class="hud-tracker-link" id="hud-btn-open-story">Story &amp; Keys (K)</button>
+                  ${
+                    activeObj.isTutorial
+                      ? `<button type="button" class="hud-tracker-link" id="hud-btn-skip-tut">Skip</button>`
+                      : ''
+                  }
+                </div>
+              </div>
+            `
+            }
+          </section>
         </div>
 
         <nav class="hud-nav-buttons" aria-label="Game Menus">
+          <button type="button" class="hud-nav-btn" id="hud-btn-guide" title="Controls & Story Chronicle">Guide <span class="kbd-tag">K</span></button>
           <button type="button" class="hud-nav-btn" id="hud-btn-map">Map <span class="kbd-tag">M</span></button>
           <button type="button" class="hud-nav-btn" id="hud-btn-journal">Journal <span class="kbd-tag">J</span></button>
           <button type="button" class="hud-nav-btn" id="hud-btn-codex">Codex <span class="kbd-tag">C</span></button>
@@ -1000,6 +1276,24 @@ export class UIManager {
     `;
 
     this.hudContainer.querySelector('#hud-btn-sky')?.addEventListener('click', () => this.actions.onCycleTimeOfDay());
+    this.hudContainer.querySelector('#hud-btn-tracker-toggle')?.addEventListener('click', () => {
+      this.userToggledTracker = true;
+      this.trackerCollapsed = !this.trackerCollapsed;
+      this.sound.playUiSound('tab');
+      this.renderHudAndStones();
+    });
+    this.hudContainer.querySelector('#hud-btn-open-story')?.addEventListener('click', () => {
+      this.guideTab = 'story';
+      this.openModal('guide');
+    });
+    this.hudContainer.querySelector('#hud-btn-skip-tut')?.addEventListener('click', () => {
+      this.stateMgr.setTutorialSkipped(true);
+      this.actions.onSaveNow();
+      this.sound.playUiSound('tab');
+      this.showToast('Tutorial skipped—press K anytime for Controls, Story Chronicle, or to re-enable lessons.');
+    });
+
+    this.hudContainer.querySelector('#hud-btn-guide')?.addEventListener('click', () => this.toggleModal('guide'));
     this.hudContainer.querySelector('#hud-btn-map')?.addEventListener('click', () => this.toggleModal('map'));
     this.hudContainer.querySelector('#hud-btn-journal')?.addEventListener('click', () => this.toggleModal('journal'));
     this.hudContainer.querySelector('#hud-btn-codex')?.addEventListener('click', () => this.toggleModal('codex'));
@@ -1010,17 +1304,25 @@ export class UIManager {
 
     // Render Seven Resonance Stones Dock
     this.stoneDock.style.display =
-      this.modal === 'map' || this.modal === 'journal' || this.modal === 'pause' || this.modal === 'ending'
+      this.modal === 'map' ||
+      this.modal === 'journal' ||
+      this.modal === 'guide' ||
+      this.modal === 'pause' ||
+      this.modal === 'ending'
         ? 'none'
         : 'flex';
 
     const highlightedStone =
       this.modal === 'encounter' && this.encounterCtx
         ? this.encounterCtx.judge.getSnapshot().highlightedStone
+        : this.modal === 'boss' && this.bossSession && !this.bossVictoryInfo
+        ? this.bossSession.getSnapshot().judgeSnapshot.highlightedStone
         : null;
     const guidingActive =
       this.modal === 'encounter' && this.encounterCtx
         ? this.encounterCtx.judge.getSnapshot().guidingLightActive
+        : this.modal === 'boss' && this.bossSession
+        ? this.bossSession.getSnapshot().judgeSnapshot.guidingLightActive
         : state.accessibility.guidingLight;
 
     const currentInst = INSTRUMENTS[state.equippedInstrument];
@@ -1070,6 +1372,12 @@ export class UIManager {
         this.actions.onSaveNow();
         this.renderHudAndStones();
         this.renderModal();
+      } else if (this.modal === 'boss' && this.bossSession) {
+        const snap = this.bossSession.toggleGuidingLight();
+        state.accessibility.guidingLight = snap.judgeSnapshot.guidingLightActive;
+        this.actions.onSaveNow();
+        this.renderHudAndStones();
+        this.renderModal();
       } else {
         this.toggleGlobalGuidingLight();
       }
@@ -1108,37 +1416,10 @@ export class UIManager {
       return;
     }
 
-    const step = this.stateMgr.getState().onboardingStep;
-    let echoHint = '';
-    switch (step) {
-      case 0:
-        echoHint =
-          'Echo chimes softly: Walk with W A S D (or left thumbstick) and drag to look toward the Canopy Harp-Tree.';
-        break;
-      case 1:
-        echoHint =
-          'Echo twirls: Press Space to Jump (Shift to Sprint), or play any Resonance Stone (1–7) below!';
-        break;
-      case 2:
-        echoHint =
-          'Echo drifts ahead: Visit the Shrine of Sunlit Buds nearby and press E to learn Whispering Grove’s Joy melody.';
-        break;
-      case 3:
-        echoHint =
-          'You learned Joy! Approach Lina the Loom-Weaver (E) and sing Joy to greet her without spoken words.';
-        break;
-      case 4:
-        echoHint =
-          'Now awaken the Canopy Harp-Tree Conduit (E)—then roam freely across the five outer lands in any order!';
-        break;
-      default:
-        echoHint = '';
-    }
-
-    this.centerPrompts.innerHTML = `
-      ${echoHint ? `<div class="echo-whisper-banner">${echoHint}</div>` : ''}
-      ${this.toastMessage ? `<div class="toast-banner">${this.toastMessage}</div>` : ''}
-    `;
+    // Keep the top-center horizon completely clean except for transient event toasts
+    this.centerPrompts.innerHTML = this.toastMessage
+      ? `<div class="toast-banner">${this.toastMessage}</div>`
+      : '';
   }
 
   private renderInteractBanner(): void {
@@ -1165,8 +1446,14 @@ export class UIManager {
       case 'title':
         this.renderTitleScreen();
         return;
+      case 'prologue':
+        this.renderPrologueModal();
+        return;
       case 'encounter':
         this.renderEncounterModal();
+        return;
+      case 'boss':
+        this.renderBossModal();
         return;
       case 'dialogue':
         this.renderDialogueModal();
@@ -1179,6 +1466,9 @@ export class UIManager {
         return;
       case 'codex':
         this.renderCodexModal();
+        return;
+      case 'guide':
+        this.renderGuideModal();
         return;
       case 'pause':
         this.renderPauseSettingsModal();
@@ -1248,7 +1538,7 @@ export class UIManager {
       </main>
       <footer class="title-footer-hint">
         <span>
-          <strong>WASD</strong> Move · <strong>Drag</strong> Look · <strong>Space</strong> Jump · <strong>1–7</strong> Resonance Stones · <strong>E</strong> Interact · <strong>T</strong> Shift Sky · <strong>Z</strong> Zen View
+          <strong>WASD</strong> Move · <strong>Drag</strong> Look · <strong>F</strong> Recenter · <strong>1–7</strong> Stones · <strong>E</strong> Interact · <strong>K</strong> Story &amp; Guide · <strong>Z</strong> Zen View
         </span>
         <span>Press <strong>Enter</strong> to Step Into the Grove</span>
       </footer>
@@ -1279,6 +1569,395 @@ export class UIManager {
     });
 
     this.modalHost.appendChild(wrap);
+  }
+
+  private renderPrologueModal(): void {
+    const beat = STORY_PROLOGUE_BEATS[this.prologueBeatIndex] ?? STORY_PROLOGUE_BEATS[0];
+    const isFirst = this.prologueBeatIndex === 0;
+    const isLast = this.prologueBeatIndex === STORY_PROLOGUE_BEATS.length - 1;
+
+    let emblemSvg = '';
+    if (beat.emblemKind === 'core') {
+      emblemSvg = `
+        <svg class="prologue-emblem" viewBox="0 0 84 84" fill="none" aria-hidden="true">
+          <circle cx="42" cy="42" r="36" stroke="#f2c166" stroke-width="1.5" stroke-opacity="0.7" />
+          <ellipse cx="42" cy="42" rx="34" ry="14" transform="rotate(-26 42 42)" stroke="#69d8d1" stroke-width="1.6" />
+          <ellipse cx="42" cy="42" rx="34" ry="14" transform="rotate(26 42 42)" stroke="#f2c166" stroke-width="1.4" />
+          <polygon points="42,14 56,42 42,70 28,42" fill="rgba(105,216,209,0.22)" stroke="#ffe5a3" stroke-width="1.8" />
+          <circle cx="42" cy="42" r="6" fill="#fff4d2" />
+        </svg>`;
+    } else if (beat.emblemKind === 'hush') {
+      emblemSvg = `
+        <svg class="prologue-emblem" viewBox="0 0 84 84" fill="none" aria-hidden="true">
+          <circle cx="42" cy="42" r="35" stroke="#b47cff" stroke-width="1.5" stroke-dasharray="6 5" />
+          <polygon points="42,10 62,36 42,74 22,36" fill="rgba(143,100,214,0.24)" stroke="#d6b2ff" stroke-width="1.8" />
+          <polygon points="42,24 51,38 42,54 33,38" fill="#c792ff" opacity="0.88" />
+          <circle cx="15" cy="42" r="4" fill="#d6b2ff" />
+          <circle cx="69" cy="42" r="4" fill="#d6b2ff" />
+          <circle cx="42" cy="11" r="4" fill="#f2c166" />
+        </svg>`;
+    } else {
+      emblemSvg = `
+        <svg class="prologue-emblem" viewBox="0 0 84 84" fill="none" aria-hidden="true">
+          <circle cx="42" cy="42" r="34" stroke="#69d8d1" stroke-width="1.4" stroke-opacity="0.65" />
+          <circle cx="42" cy="42" r="24" stroke="#f2c166" stroke-width="1.6" />
+          <polygon points="42,20 53,42 42,64 31,42" fill="#fff2cb" stroke="#f2c166" stroke-width="1.6" />
+          <circle cx="42" cy="42" r="5" fill="#69d8d1" />
+        </svg>`;
+    }
+
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay full-center';
+    overlay.innerHTML = `
+      <section class="modal-panel prologue-panel" role="dialog" aria-labelledby="prologue-title">
+        ${emblemSvg}
+        <div class="prologue-chapter-tag">${beat.chapterTag}</div>
+        <h2 class="prologue-title" id="prologue-title">${beat.title}</h2>
+        <p class="prologue-body">${beat.body}</p>
+        <div class="prologue-callout">${beat.lessonCallout}</div>
+
+        <div class="prologue-dots" aria-label="Prologue Progress">
+          ${STORY_PROLOGUE_BEATS.map(
+            (b) =>
+              `<button type="button" class="prologue-dot ${
+                b.index === this.prologueBeatIndex ? 'active' : ''
+              }" data-pdot="${b.index}" aria-label="Chapter ${b.index + 1}"></button>`
+          ).join('')}
+        </div>
+
+        <div class="prologue-actions">
+          <button type="button" class="btn-subtle" id="btn-prologue-skip">Skip Prologue (Esc)</button>
+          <div style="display:flex; gap:10px;">
+            ${
+              !isFirst
+                ? `<button type="button" class="btn-secondary" id="btn-prologue-prev">Back</button>`
+                : ''
+            }
+            <button type="button" class="btn-primary" id="btn-prologue-next">
+              ${isLast ? 'Step Into Whispering Grove →' : 'Continue →'}
+            </button>
+          </div>
+        </div>
+      </section>
+    `;
+
+    overlay.querySelector('#btn-prologue-skip')?.addEventListener('click', () => this.finishPrologue());
+    overlay.querySelector('#btn-prologue-prev')?.addEventListener('click', () => {
+      if (this.prologueBeatIndex > 0) {
+        this.prologueBeatIndex -= 1;
+        this.sound.playUiSound('tab');
+        this.renderModal();
+      }
+    });
+    overlay.querySelector('#btn-prologue-next')?.addEventListener('click', () => {
+      if (!isLast) {
+        this.prologueBeatIndex += 1;
+        this.sound.playUiSound('tab');
+        this.renderModal();
+      } else {
+        this.finishPrologue();
+      }
+    });
+    overlay.querySelectorAll<HTMLButtonElement>('[data-pdot]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const idx = Number(btn.getAttribute('data-pdot'));
+        if (Number.isFinite(idx)) {
+          this.prologueBeatIndex = idx;
+          this.sound.playUiSound('tab');
+          this.renderModal();
+        }
+      });
+    });
+
+    this.modalHost.appendChild(overlay);
+  }
+
+  private renderBossModal(): void {
+    if (!this.bossSession) return;
+    const snap = this.bossSession.getSnapshot();
+    const isVictory = Boolean(this.bossVictoryInfo) || snap.isDefeated;
+
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay';
+
+    if (isVictory) {
+      const levelBonus = this.bossVictoryInfo?.leveledUpTo
+        ? `Reached Resonance Level ${this.bossVictoryInfo.leveledUpTo} · Unlocked Harmonic Pulse (Q)!`
+        : 'Whispering Grove’s Canopy Harp-Tree Conduit is now unsealed!';
+      overlay.innerHTML = `
+        <section class="modal-panel boss-panel victory" role="dialog" aria-labelledby="boss-title">
+          <div class="boss-victory-box">
+            <div class="boss-badge" style="background:rgba(242,193,102,0.2); border-color:rgba(242,193,102,0.55); color:#fff3d1;">
+              Act I Boss Purified · Victory
+            </div>
+            <h2 class="modal-title" id="boss-title" style="font-size:26px; margin:6px 0 10px;">
+              ${HOLLOW_MAESTRO_BOSS.victoryTitle}
+            </h2>
+            <p class="prologue-body" style="font-size:14.5px; margin-bottom:8px;">
+              ${HOLLOW_MAESTRO_BOSS.victoryStory}
+            </p>
+            <div class="boss-victory-reward">
+              <span>+${HOLLOW_MAESTRO_BOSS.xpReward} Resonance XP</span>
+              <span>·</span>
+              <span>${levelBonus}</span>
+            </div>
+            <div>
+              <button type="button" class="btn-primary" id="btn-boss-finish">
+                Continue to the Canopy Harp-Tree Conduit (Space)
+              </button>
+            </div>
+          </div>
+        </section>
+      `;
+
+      overlay.querySelector('#btn-boss-finish')?.addEventListener('click', () => this.closeModal());
+      this.modalHost.appendChild(overlay);
+      return;
+    }
+
+    const jSnap = snap.judgeSnapshot;
+    const slotsHtml = jSnap.targetNotes
+      .map((stoneId, idx) => {
+        const matched = idx < jSnap.matchedCount;
+        const isGuidedNext = idx === jSnap.matchedCount && jSnap.guidingLightActive;
+        const st = getStoneDef(stoneId);
+        if (matched) {
+          return `<div class="note-slot matched" title="Matched Stone ${stoneId}">
+            ${renderStoneShapeSvg(st.shape, st.color, 22)}
+          </div>`;
+        }
+        if (isGuidedNext) {
+          return `<div class="note-slot" style="border-color:#f2c166;" title="Guiding Light: Stone ${stoneId}">
+            ${renderStoneShapeSvg(st.shape, st.color, 20)}
+          </div>`;
+        }
+        return `<div class="note-slot">♪</div>`;
+      })
+      .join('');
+
+    let contourMsg = '';
+    if (jSnap.contourHint === 'rises') {
+      contourMsg = 'Contour Assist: ↑ The next note RISES to a higher stone.';
+    } else if (jSnap.contourHint === 'falls') {
+      contourMsg = 'Contour Assist: ↓ The next note FALLS to a lower stone.';
+    } else if (jSnap.contourHint === 'stays') {
+      contourMsg = 'Contour Assist: → The next note STAYS on the same stone.';
+    }
+
+    const shieldsHtml = [0, 1, 2]
+      .map((idx) => {
+        const broken = idx < snap.currentPhaseIndex;
+        return `<span class="boss-shield-pip ${broken ? 'shattered' : ''}">
+          ${broken ? '✦ Broken' : `◆ Shield ${idx + 1}`}
+        </span>`;
+      })
+      .join('');
+
+    overlay.innerHTML = `
+      <section class="modal-panel boss-panel" role="dialog" aria-labelledby="boss-title">
+        <div class="modal-header">
+          <div>
+            <div class="boss-badge">${snap.bossTitle}</div>
+            <h2 class="modal-title" id="boss-title">${snap.bossName}</h2>
+            <div class="modal-subtitle">${snap.currentPhase.telegraphCue}</div>
+          </div>
+          <button type="button" class="btn-subtle" id="btn-boss-close">Step Back (Esc)</button>
+        </div>
+
+        <div class="boss-shields-bar">
+          <span class="boss-phase-label">${snap.currentPhase.name}</span>
+          <div class="boss-shield-pips" aria-label="Boss Dissonance Shields Remaining">${shieldsHtml}</div>
+        </div>
+
+        <div class="boss-story-box">${snap.lastEventMessage}</div>
+
+        <div class="encounter-slots">${slotsHtml}</div>
+
+        ${contourMsg ? `<div class="assist-banner">${contourMsg}</div>` : ''}
+        ${
+          jSnap.missCount >= 3 && jSnap.guidingLightActive
+            ? `<div class="assist-banner">Echo’s Guiding Light highlighted Stone ${jSnap.highlightedStone} below to help shatter the shield.</div>`
+            : ''
+        }
+
+        <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-top:12px;">
+          <button type="button" class="btn-primary" id="btn-boss-replay">
+            Replay Maestro’s Phrase (Space)
+          </button>
+          <button type="button" class="btn-secondary" id="btn-boss-guide">
+            Guiding Light: ${jSnap.guidingLightActive ? 'On' : 'Off'}
+          </button>
+        </div>
+        <p style="text-align:center; font-size:12px; color:var(--text-muted); margin:10px 0 0;">
+          Play on Stones 1–7, keys A S D F G H J, or click/tap below to shatter all 3 Dissonance Shields.
+        </p>
+      </section>
+    `;
+
+    overlay.querySelector('#btn-boss-close')?.addEventListener('click', () => this.closeModal());
+    overlay.querySelector('#btn-boss-replay')?.addEventListener('click', () => this.replayBossPhaseMelody());
+    overlay.querySelector('#btn-boss-guide')?.addEventListener('click', () => {
+      const next = this.bossSession!.toggleGuidingLight();
+      this.stateMgr.getState().accessibility.guidingLight = next.judgeSnapshot.guidingLightActive;
+      this.actions.onSaveNow();
+      this.renderHudAndStones();
+      this.renderModal();
+    });
+
+    this.modalHost.appendChild(overlay);
+  }
+
+  private renderGuideModal(): void {
+    const state = this.stateMgr.getState();
+    const summary = this.stateMgr.getWorldCompletionSummary();
+    const bossDone = state.defeatedBosses.includes(BEGINNING_BOSS_ID);
+    const groveDone = state.restoredConduits.includes('whispering_grove');
+
+    let bodyHtml = '';
+    if (this.guideTab === 'controls') {
+      bodyHtml = `
+        <div class="guide-controls-grid">
+          ${CONTROLS_REFERENCE.map(
+            (group) => `
+            <div class="item-card">
+              <div class="item-card-title">${group.category}</div>
+              <div>
+                ${group.items
+                  .map(
+                    (it) => `
+                  <div class="guide-key-row">
+                    <span class="guide-key-pill">${it.keys}</span>
+                    <span style="color:var(--text-secondary); text-align:right;">${it.action}</span>
+                  </div>
+                `
+                  )
+                  .join('')}
+              </div>
+            </div>
+          `
+          ).join('')}
+        </div>
+
+        <div class="item-card highlighted">
+          <div class="item-card-title">
+            <span>Newcomer Quick Actions</span>
+            <span class="item-card-meta">${
+              state.onboardingStep >= 6
+                ? 'Tutorial Complete'
+                : state.tutorialSkipped
+                ? 'Tutorial Paused'
+                : `Lesson ${state.onboardingStep + 1} of 6`
+            }</span>
+          </div>
+          <div class="item-card-desc">
+            Camera feels off-axis? Press <strong>F</strong> anytime to swing smoothly behind the Traveler. Auto-Follow Camera &amp; Look Sensitivity can also be adjusted in Settings (Esc).
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:4px;">
+            <button type="button" class="btn-primary" id="btn-guide-prologue">Replay Story Prologue</button>
+            <button type="button" class="btn-secondary" id="btn-guide-toggle-tut">
+              ${state.tutorialSkipped ? 'Resume Newcomer Tutorial' : 'Restart Tutorial Lessons'}
+            </button>
+            <button type="button" class="btn-secondary" id="btn-guide-recenter">Recenter Camera (F)</button>
+          </div>
+        </div>
+      `;
+    } else {
+      bodyHtml = `
+        <div class="story-act-list">
+          <div class="story-act-card ${groveDone ? 'done' : ''}">
+            <div class="item-card-title">
+              <span>Act I · Whispering Grove &amp; The Hollow Maestro</span>
+              <span class="item-card-meta">${groveDone ? 'Completed' : bossDone ? 'Boss Defeated' : 'In Progress'}</span>
+            </div>
+            <div class="item-card-desc" style="margin-top:5px;">
+              Long ago, the eight lands communicated without spoken words—only melody and emotion. After the Great Hush silenced the Sound Core, a dark sentinel named <strong>The Hollow Maestro</strong> coiled around Whispering Grove’s Canopy Harp-Tree. Learn <em>Joy</em> at the Shrine of Sunlit Buds, wake Lina’s wind-loom, shatter the Maestro’s three Dissonance Shields, and awaken the Grove’s Conduit.
+            </div>
+          </div>
+
+          <div class="story-act-card ${summary.outerFiveRestoredCount >= 5 ? 'done' : ''}">
+            <div class="item-card-title">
+              <span>Act II · The Five Outer Valleys &amp; Emotional Voices</span>
+              <span class="item-card-meta">${summary.outerFiveRestoredCount} / 5 Conduits Restored</span>
+            </div>
+            <div class="item-card-desc" style="margin-top:5px;">
+              Roam freely across five interconnected biomes in any order: <strong>Whispering Grove</strong> (Joy · Major), <strong>Stillwater Lake</strong> (Calm · Dorian), <strong>Rain Hollow</strong> (Sorrow · Natural Minor), <strong>Ember Peaks</strong> (Courage · Mixolydian), and <strong>Crystal Spires</strong> (Wonder · Lydian). Each valley’s keeper responds uniquely to the emotional melody you sing.
+            </div>
+          </div>
+
+          <div class="story-act-card ${state.soundCoreCompleted ? 'done' : ''}">
+            <div class="item-card-title">
+              <span>Act III · The Sound Core &amp; Far Horizons</span>
+              <span class="item-card-meta">${
+                state.epilogueCompleted
+                  ? 'True Symphony Complete'
+                  : state.soundCoreCompleted
+                  ? 'Epilogue Unlocked'
+                  : 'Awaiting Five Voices'
+              }</span>
+            </div>
+            <div class="item-card-desc" style="margin-top:5px;">
+              Once all five outer ley-beams ignite the central <strong>Sound Core</strong>, cross the southern bridge to answer the five Hush Aspects and sing <em>Whole Harmony</em>. Doing so parts the Mirage Veil to the <strong>Amber Dunes</strong> (Longing) and raises the Starlight Stairway to the <strong>Astral Observatory</strong> (Serenity).
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    const overlay = document.createElement('div');
+    overlay.className = 'modal-overlay full-center';
+    overlay.innerHTML = `
+      <section class="modal-panel" role="dialog" aria-label="Controls and Story Chronicle Guide">
+        <div class="modal-header">
+          <div>
+            <h2 class="modal-title">Traveler’s Guide &amp; Story Chronicle</h2>
+            <div class="modal-subtitle">Master controls, camera comfort, and the nonverbal musical story of Project SCA</div>
+          </div>
+          <button type="button" class="btn-subtle" id="btn-guide-close">Close (K)</button>
+        </div>
+
+        <div class="tab-bar">
+          <button type="button" class="tab-btn ${this.guideTab === 'controls' ? 'active' : ''}" data-gtab="controls">
+            Controls &amp; Tutorial
+          </button>
+          <button type="button" class="tab-btn ${this.guideTab === 'story' ? 'active' : ''}" data-gtab="story">
+            Story Chronicle (Acts I–III)
+          </button>
+        </div>
+
+        ${bodyHtml}
+      </section>
+    `;
+
+    overlay.querySelector('#btn-guide-close')?.addEventListener('click', () => this.closeModal());
+    overlay.querySelectorAll<HTMLButtonElement>('[data-gtab]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.guideTab = btn.getAttribute('data-gtab') as 'controls' | 'story';
+        this.sound.playUiSound('tab');
+        this.renderModal();
+      });
+    });
+
+    overlay.querySelector('#btn-guide-prologue')?.addEventListener('click', () => {
+      this.openPrologueReplay();
+    });
+    overlay.querySelector('#btn-guide-toggle-tut')?.addEventListener('click', () => {
+      if (state.tutorialSkipped) {
+        this.stateMgr.setTutorialSkipped(false);
+      } else {
+        state.onboardingStep = 0;
+        this.tutorialStoneNotesPlayed = 0;
+        this.stateMgr.setTutorialSkipped(false);
+      }
+      this.actions.onSaveNow();
+      this.closeModal();
+      this.showToast('Newcomer tutorial active in the top-left guide card!');
+    });
+    overlay.querySelector('#btn-guide-recenter')?.addEventListener('click', () => {
+      this.actions.onRecenterCamera();
+      this.closeModal();
+    });
+
+    this.modalHost.appendChild(overlay);
   }
 
   private renderEncounterModal(): void {
@@ -2166,6 +2845,51 @@ export class UIManager {
         </div>
 
         <div class="setting-row">
+          <span>Auto-Follow Camera While Turning</span>
+          <button type="button" class="pill-toggle ${
+            state.controls.autoFollowCamera ? 'active' : ''
+          }" id="set-autofollow">
+            ${state.controls.autoFollowCamera ? 'Enabled (Smooth)' : 'Manual Orbit Only'}
+          </button>
+        </div>
+
+        <div class="setting-row">
+          <label for="rng-cam-sens">Camera Look Sensitivity (${state.controls.cameraSensitivity.toFixed(
+            1
+          )}×)</label>
+          <input id="rng-cam-sens" type="range" min="50" max="180" value="${Math.round(
+            state.controls.cameraSensitivity * 100
+          )}" />
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div>Graphics Quality</div>
+            <div style="font-size:11.5px; color:var(--text-muted);">
+              Active: ${this.actions.getGraphicsQualityLabel()}
+            </div>
+          </div>
+          <div class="quality-selector" role="group" aria-label="Graphics Quality">
+            ${(
+              [
+                ['auto', 'Auto'],
+                ['high', 'High'],
+                ['balanced', 'Balanced'],
+                ['performance', 'Saver'],
+              ] as Array<[GraphicsQualityMode, string]>
+            )
+              .map(
+                ([mode, label]) => `
+                <button type="button" class="pill-toggle ${
+                  (state.controls.graphicsQuality ?? 'auto') === mode ? 'active' : ''
+                }" data-gfx-mode="${mode}">${label}</button>
+              `
+              )
+              .join('')}
+          </div>
+        </div>
+
+        <div class="setting-row">
           <span>On-Screen Touch Controls</span>
           <button type="button" class="pill-toggle ${
             this.actions.isTouchControlsVisible() ? 'active' : ''
@@ -2176,6 +2900,8 @@ export class UIManager {
 
         <div style="display:flex; gap:10px; flex-wrap:wrap; margin-top:18px;">
           <button type="button" class="btn-primary" id="btn-set-save">Save Journey Now</button>
+          <button type="button" class="btn-secondary" id="btn-set-guide">Controls &amp; Story Guide (K)</button>
+          <button type="button" class="btn-secondary" id="btn-set-prologue">Replay Story Prologue</button>
           ${
             state.soundCoreCompleted
               ? `<button type="button" class="btn-secondary" id="btn-set-ending">View Completion Summary</button>`
@@ -2200,8 +2926,33 @@ export class UIManager {
       this.renderModal();
     });
 
+    overlay.querySelector('#set-autofollow')?.addEventListener('click', () => {
+      state.controls.autoFollowCamera = !state.controls.autoFollowCamera;
+      this.actions.onSaveNow();
+      this.renderModal();
+    });
+
+    overlay.querySelector('#rng-cam-sens')?.addEventListener('input', (e) => {
+      state.controls.cameraSensitivity = Number((e.target as HTMLInputElement).value) / 100;
+      this.actions.onSaveNow();
+    });
+    overlay.querySelector('#rng-cam-sens')?.addEventListener('change', () => this.renderModal());
+
+    overlay.querySelectorAll<HTMLButtonElement>('[data-gfx-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.getAttribute('data-gfx-mode') as GraphicsQualityMode;
+        state.controls.graphicsQuality = mode;
+        const activeLabel = this.actions.onGraphicsQualityChange(mode);
+        this.actions.onSaveNow();
+        this.sound.playUiSound('tab');
+        this.showToast(`Graphics Quality: ${activeLabel}.`, 2400);
+        this.renderModal();
+      });
+    });
+
     overlay.querySelector('#set-touch')?.addEventListener('click', () => {
       this.actions.onToggleTouchControls();
+      this.syncBodyState();
       this.renderModal();
     });
 
@@ -2223,6 +2974,15 @@ export class UIManager {
       this.actions.onSaveNow();
       this.sound.playUiSound('confirm');
       this.showToast('Journey saved to localStorage.');
+    });
+
+    overlay.querySelector('#btn-set-guide')?.addEventListener('click', () => {
+      this.guideTab = 'controls';
+      this.openModal('guide');
+    });
+
+    overlay.querySelector('#btn-set-prologue')?.addEventListener('click', () => {
+      this.openPrologueReplay();
     });
 
     overlay.querySelector('#btn-set-ending')?.addEventListener('click', () => {

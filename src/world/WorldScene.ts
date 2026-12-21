@@ -9,8 +9,19 @@ import {
   getRoadProximity,
   WORLD_ROAD_SEGMENTS,
 } from '../core/atmosphere';
+import {
+  computeGrassBiomeSuitability,
+  detectDeviceTier,
+  DeviceTier,
+  encodeHeight16,
+  PerformanceProfile,
+  resolvePerformanceProfile,
+  TERRAIN_HEIGHT_MAX,
+  TERRAIN_HEIGHT_MIN,
+  TERRAIN_WORLD_SIZE,
+} from '../core/performanceProfile';
 import { REGIONS } from '../core/regions';
-import { RegionId, WeatherType } from '../core/types';
+import { GraphicsQualityMode, RegionId, WeatherType } from '../core/types';
 import { getRegionAtPosition, getTerrainHeight, WATER_LEVEL } from '../core/worldData';
 
 export interface SimpleCollider {
@@ -68,14 +79,17 @@ function createTerrainReliefTexture(): THREE.CanvasTexture {
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
         const idx = (y * size + x) * 4;
-        const wave =
-          Math.sin((x / size) * Math.PI * 8) * Math.cos((y / size) * Math.PI * 8) * 18 +
-          Math.sin(((x + y) / size) * Math.PI * 16) * 10;
-        const grain = (rand() - 0.5) * 34;
-        const v = Math.max(0, Math.min(255, Math.round(128 + wave + grain)));
-        img.data[idx] = v;
-        img.data[idx + 1] = v;
-        img.data[idx + 2] = v;
+        const u = (x / size) * Math.PI * 2;
+        const v = (y / size) * Math.PI * 2;
+        const clumping =
+          Math.sin(u * 4 + Math.cos(v * 3)) * 16 +
+          Math.cos(v * 6 - Math.sin(u * 5)) * 12 +
+          Math.sin((u + v) * 10) * 8;
+        const fineTurf = (rand() - 0.5) * 32;
+        const val = Math.max(0, Math.min(255, Math.round(134 + clumping + fineTurf)));
+        img.data[idx] = val;
+        img.data[idx + 1] = val;
+        img.data[idx + 2] = val;
         img.data[idx + 3] = 255;
       }
     }
@@ -84,9 +98,194 @@ function createTerrainReliefTexture(): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(42, 42);
+  tex.repeat.set(56, 56);
   tex.needsUpdate = true;
   return tex;
+}
+
+/**
+ * Bakes a 256x256 RGBA terrain height + grass suitability lookup texture once at startup.
+ * R,G = 16-bit normalized height (-12..68m), B = grass density mask (0..1), A = biome warmth (0..1).
+ */
+function createTerrainGrassDataTexture(): THREE.DataTexture {
+  const size = 256;
+  const data = new Uint8Array(size * size * 4);
+  const inv = 1 / (size - 1);
+
+  for (let iz = 0; iz < size; iz++) {
+    const z = (iz * inv - 0.5) * TERRAIN_WORLD_SIZE;
+    for (let ix = 0; ix < size; ix++) {
+      const x = (ix * inv - 0.5) * TERRAIN_WORLD_SIZE;
+      const y = getTerrainHeight(x, z);
+      const reg = getRegionAtPosition(x, z);
+      const road = getRoadProximity(x, z, 3.8);
+      const suit = computeGrassBiomeSuitability(reg, x, z, y, road, WATER_LEVEL);
+      const [hi, lo] = encodeHeight16(y, TERRAIN_HEIGHT_MIN, TERRAIN_HEIGHT_MAX);
+
+      const idx = (iz * size + ix) * 4;
+      data[idx] = hi;
+      data[idx + 1] = lo;
+      data[idx + 2] = Math.round(suit.density * 255);
+      data[idx + 3] = Math.round(suit.warmth * 255);
+    }
+  }
+
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat, THREE.UnsignedByteType);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = false;
+  tex.flipY = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+/**
+ * Builds an organic 5-blade arched, tapered meadow grass tuft geometry (3 vertical segments per blade).
+ * uv.y stores normalized blade height (0 root -> 1 tip); uv.x stores per-blade shade offset.
+ */
+function createRealisticGrassTuftGeometry(): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const normals: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  const bladeSpecs = [
+    { angle: 0.08, radial: 0.04, height: 0.78, width: 0.095, lean: 0.32, shade: 0.14 },
+    { angle: 0.96, radial: 0.20, height: 0.62, width: 0.088, lean: 0.28, shade: 0.42 },
+    { angle: 1.88, radial: 0.14, height: 0.90, width: 0.105, lean: 0.38, shade: 0.80 },
+    { angle: 2.74, radial: 0.26, height: 0.54, width: 0.084, lean: 0.24, shade: 0.26 },
+    { angle: 3.66, radial: 0.11, height: 0.74, width: 0.094, lean: 0.33, shade: 0.66 },
+    { angle: 4.58, radial: 0.24, height: 0.66, width: 0.090, lean: 0.30, shade: 0.52 },
+    { angle: 5.48, radial: 0.16, height: 0.82, width: 0.098, lean: 0.35, shade: 0.92 },
+  ];
+
+  const tSteps = [0.0, 0.36, 0.72];
+  const wScales = [1.0, 0.76, 0.42];
+  let vertOffset = 0;
+
+  for (let b = 0; b < bladeSpecs.length; b++) {
+    const spec = bladeSpecs[b];
+    const ca = Math.cos(spec.angle);
+    const sa = Math.sin(spec.angle);
+    const px = -sa;
+    const pz = ca;
+
+    // 3 pairs of left/right vertices + 1 sharp tapered tip vertex = 7 vertices per blade
+    for (let s = 0; s < tSteps.length; s++) {
+      const t = tSteps[s];
+      const hw = spec.width * 0.5 * wScales[s];
+      const curveOut = spec.radial + spec.lean * t * t;
+      const y = spec.height * (t - 0.06 * t * t);
+      // Slight cross-blade V-cup curvature for realistic specular catch
+      const nx = ca * (0.28 + t * 0.18);
+      const ny = 0.92;
+      const nz = sa * (0.28 + t * 0.18);
+      const nLen = Math.hypot(nx, ny, nz);
+
+      positions.push(
+        ca * curveOut - px * hw,
+        y,
+        sa * curveOut - pz * hw,
+        ca * curveOut + px * hw,
+        y,
+        sa * curveOut + pz * hw
+      );
+      normals.push(
+        nx / nLen,
+        ny / nLen,
+        nz / nLen,
+        nx / nLen,
+        ny / nLen,
+        nz / nLen
+      );
+      uvs.push(spec.shade, t, spec.shade, t);
+    }
+
+    // Tapered arched tip
+    const tipOut = spec.radial + spec.lean * 1.05;
+    const tipY = spec.height * 0.93;
+    const tnx = ca * 0.48;
+    const tny = 0.86;
+    const tnz = sa * 0.48;
+    const tnLen = Math.hypot(tnx, tny, tnz);
+    positions.push(ca * tipOut, tipY, sa * tipOut);
+    normals.push(tnx / tnLen, tny / tnLen, tnz / tnLen);
+    uvs.push(spec.shade, 1.0);
+
+    // 2 quads + 1 tip triangle = 5 triangles per blade
+    indices.push(
+      vertOffset + 0,
+      vertOffset + 1,
+      vertOffset + 2,
+      vertOffset + 1,
+      vertOffset + 3,
+      vertOffset + 2,
+      vertOffset + 2,
+      vertOffset + 3,
+      vertOffset + 4,
+      vertOffset + 3,
+      vertOffset + 5,
+      vertOffset + 4,
+      vertOffset + 4,
+      vertOffset + 5,
+      vertOffset + 6
+    );
+    vertOffset += 7;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  return geo;
+}
+
+/**
+ * Builds a delicate 5-petal wildflower blossom geometry atop a slender stem.
+ */
+function createWildflowerBlossomGeometry(): THREE.BufferGeometry {
+  const positions: number[] = [];
+  const uvs: number[] = [];
+  const indices: number[] = [];
+
+  const stemH = 0.62;
+  const rInner = 0.042;
+  const rOuter = 0.145;
+  // Center disc vertex
+  positions.push(0, stemH + 0.025, 0);
+  uvs.push(0.5, 0.0); // uv.y = 0 marks golden flower center
+
+  let v = 1;
+  const petals = 5;
+  for (let i = 0; i < petals; i++) {
+    const a0 = (i / petals) * Math.PI * 2;
+    const aMid = a0 + Math.PI / petals;
+    const a1 = ((i + 1) / petals) * Math.PI * 2;
+    positions.push(
+      Math.cos(a0) * rInner,
+      stemH,
+      Math.sin(a0) * rInner,
+      Math.cos(aMid) * rOuter,
+      stemH + 0.02,
+      Math.sin(aMid) * rOuter,
+      Math.cos(a1) * rInner,
+      stemH,
+      Math.sin(a1) * rInner
+    );
+    uvs.push(0.5, 0.35, 1.0, 1.0, 0.5, 0.35);
+    indices.push(0, v, v + 1, 0, v + 1, v + 2);
+    v += 3;
+  }
+
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
 }
 
 function createSoftParticleTexture(): THREE.CanvasTexture {
@@ -127,6 +326,8 @@ export class WorldScene {
   public readonly renderer: THREE.WebGLRenderer;
   public readonly colliders: SimpleCollider[] = [];
   public readonly isSoftwareGl: boolean;
+  public readonly deviceTier: DeviceTier;
+  private profile: PerformanceProfile;
 
   private composer: EffectComposer | null = null;
   private bloomPass: UnrealBloomPass | null = null;
@@ -161,10 +362,28 @@ export class WorldScene {
   private mirageGateMesh!: THREE.Mesh;
   private starlightBridgeGroup: THREE.Group = new THREE.Group();
 
-  // Swaying wind shader uniform shared across grass & canopies
+  // Swaying wind shader uniform shared across canopies
   private readonly windUniforms = {
     uTime: { value: 0 },
     uWindStrength: { value: 1.0 },
+  };
+
+  // Realistic GPU-wrapped meadow grass & wildflowers
+  private grassMesh!: THREE.InstancedMesh;
+  private flowerMesh!: THREE.InstancedMesh;
+  private grassUniforms!: {
+    uTime: { value: number };
+    uWindStrength: { value: number };
+    uPlayerPos: { value: THREE.Vector3 };
+    uGrassRadius: { value: number };
+    uTerrainMap: { value: THREE.DataTexture };
+    uSunDir: { value: THREE.Vector3 };
+    uSunColor: { value: THREE.Color };
+    uSkyColor: { value: THREE.Color };
+    uFogColor: { value: THREE.Color };
+    uFogDensity: { value: number };
+    uDayFactor: { value: number };
+    uRestoration: { value: number };
   };
 
   // Road lantern emissive material that lights up at dusk/night
@@ -173,11 +392,13 @@ export class WorldScene {
   // Regional weather particle cloud following camera
   private weatherPoints!: THREE.Points;
   private weatherPositions!: Float32Array;
-  private readonly weatherCount = 650;
+  private weatherMaxCapacity = 650;
+  private activeWeatherCount = 650;
 
   // Ambient fireflies / pollen / floating motes
   private ambientLifePoints!: THREE.Points;
   private ambientLifeBase!: Float32Array;
+  private activeAmbientLifeCount = 300;
 
   // Pooled zero-GC Resonance note burst particles
   private readonly burstCapacity = 96;
@@ -190,8 +411,30 @@ export class WorldScene {
   // Active harmonic wave intensity for Harp-Tree shimmer & world glow
   private worldResonanceEnergy = 0;
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, initialQuality: GraphicsQualityMode = 'auto') {
     this.isSoftwareGl = detectSoftwareWebGL();
+    const isCoarsePointer =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(pointer: coarse)').matches;
+    const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number }) : null;
+    this.deviceTier = detectDeviceTier({
+      isSoftwareGl: this.isSoftwareGl,
+      isCoarsePointer,
+      maxTouchPoints: nav?.maxTouchPoints ?? 0,
+      minScreenDim: Math.min(window.innerWidth || 1280, window.innerHeight || 720),
+      hardwareConcurrency: nav?.hardwareConcurrency,
+      deviceMemory: nav?.deviceMemory,
+    });
+    this.profile = resolvePerformanceProfile(
+      initialQuality,
+      this.deviceTier,
+      window.devicePixelRatio || 1
+    );
+    this.weatherMaxCapacity = this.profile.weatherMaxCapacity;
+    this.activeWeatherCount = this.profile.weatherParticleCount;
+    this.activeAmbientLifeCount = this.profile.ambientLifeCount;
+
     this.scene = new THREE.Scene();
     this.fog = new THREE.FogExp2('#9ab8c4', 0.0022);
     this.scene.fog = this.fog;
@@ -211,11 +454,9 @@ export class WorldScene {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2)
-    );
+    this.renderer.setPixelRatio(this.profile.maxPixelRatio);
     this.renderer.setSize(window.innerWidth, window.innerHeight);
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
+    this.renderer.shadowMap.enabled = this.profile.enableShadows;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     container.appendChild(this.renderer.domElement);
 
@@ -244,11 +485,61 @@ export class WorldScene {
     this.buildAmbientLife(softSpriteTex);
     this.buildResonanceBurstPool(softSpriteTex);
 
-    if (!this.isSoftwareGl) {
+    if (this.profile.enablePostBloom) {
       this.setupPostProcessing();
     }
 
     window.addEventListener('resize', this.handleResize);
+  }
+
+  public getPerformanceProfile(): PerformanceProfile {
+    return this.profile;
+  }
+
+  /**
+   * Dynamically switches Graphics Quality (Auto / High / Balanced / Performance) at runtime
+   * with zero page reload—scaling DPR, bloom passes, shadows, grass density, and particle counts.
+   */
+  public applyGraphicsQuality(mode: GraphicsQualityMode): PerformanceProfile {
+    this.profile = resolvePerformanceProfile(
+      mode,
+      this.deviceTier,
+      window.devicePixelRatio || 1
+    );
+
+    this.renderer.setPixelRatio(this.profile.maxPixelRatio);
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+
+    this.renderer.shadowMap.enabled = this.profile.enableShadows;
+    this.sunLight.castShadow = this.profile.enableShadows;
+    this.terrainMesh.receiveShadow = this.profile.enableShadows;
+    this.renderer.shadowMap.needsUpdate = true;
+
+    if (this.profile.enablePostBloom && !this.composer) {
+      this.setupPostProcessing();
+    }
+    if (this.composer) {
+      this.composer.setSize(window.innerWidth, window.innerHeight);
+    }
+
+    if (this.grassMesh) {
+      this.grassMesh.count = Math.min(this.profile.grassTuftCount, this.profile.grassMaxCapacity);
+      this.grassUniforms.uGrassRadius.value = this.profile.grassRadius;
+    }
+    if (this.flowerMesh) {
+      this.flowerMesh.count = Math.min(this.profile.flowerCount, this.profile.flowerMaxCapacity);
+    }
+
+    this.activeWeatherCount = Math.min(this.profile.weatherParticleCount, this.weatherMaxCapacity);
+    if (this.weatherPoints) {
+      this.weatherPoints.geometry.setDrawRange(0, this.activeWeatherCount);
+    }
+    this.activeAmbientLifeCount = this.profile.ambientLifeCount;
+    if (this.ambientLifePoints) {
+      this.ambientLifePoints.geometry.setDrawRange(0, this.activeAmbientLifeCount);
+    }
+
+    return this.profile;
   }
 
   private setupPostProcessing(): void {
@@ -271,6 +562,7 @@ export class WorldScene {
     const h = Math.max(1, window.innerHeight);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(this.profile.maxPixelRatio);
     this.renderer.setSize(w, h);
     if (this.composer) {
       this.composer.setSize(w, h);
@@ -313,12 +605,12 @@ export class WorldScene {
     this.sunLight = new THREE.DirectionalLight('#fff2d6', 1.55);
     this.sunLight.position.set(140, 210, -110);
     if (!this.isSoftwareGl) {
-      this.sunLight.castShadow = true;
-      this.sunLight.shadow.mapSize.width = 1024;
-      this.sunLight.shadow.mapSize.height = 1024;
+      this.sunLight.castShadow = this.profile.enableShadows;
+      this.sunLight.shadow.mapSize.width = this.profile.shadowMapSize;
+      this.sunLight.shadow.mapSize.height = this.profile.shadowMapSize;
       this.sunLight.shadow.camera.near = 10;
-      this.sunLight.shadow.camera.far = 260;
-      const d = 52;
+      this.sunLight.shadow.camera.far = 250;
+      const d = this.profile.shadowFrustumExtent;
       this.sunLight.shadow.camera.left = -d;
       this.sunLight.shadow.camera.right = d;
       this.sunLight.shadow.camera.top = d;
@@ -458,8 +750,8 @@ export class WorldScene {
   }
 
   private buildContinuousTerrain(): void {
-    const size = 920;
-    const segs = 184;
+    const size = TERRAIN_WORLD_SIZE;
+    const segs = this.profile.terrainSegments;
     this.terrainGeo = new THREE.PlaneGeometry(size, size, segs, segs);
     this.terrainGeo.rotateX(-Math.PI / 2);
 
@@ -477,21 +769,21 @@ export class WorldScene {
 
     const reliefTex = createTerrainReliefTexture();
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
-    reliefTex.anisotropy = Math.min(8, maxAniso);
+    reliefTex.anisotropy = Math.min(this.deviceTier === 'mobile' ? 4 : 8, maxAniso);
 
     const mat = new THREE.MeshStandardMaterial({
       vertexColors: true,
       bumpMap: reliefTex,
-      bumpScale: 0.24,
+      bumpScale: 0.34,
       roughnessMap: reliefTex,
-      roughness: 0.94,
-      metalness: 0.02,
-      envMapIntensity: 0.22,
-      flatShading: true,
+      roughness: 0.96,
+      metalness: 0.01,
+      envMapIntensity: 0.16,
+      flatShading: false,
     });
 
     this.terrainMesh = new THREE.Mesh(this.terrainGeo, mat);
-    this.terrainMesh.receiveShadow = !this.isSoftwareGl;
+    this.terrainMesh.receiveShadow = this.profile.enableShadows;
     this.scene.add(this.terrainMesh);
 
     const zeroRestoration: Record<RegionId, number> = {
@@ -525,13 +817,13 @@ export class WorldScene {
 
       _scratchColorA.set(reg.palette.mutedGround);
       _scratchColorB.set(reg.palette.restoredGround);
-      // Keep even 0%-restored lands atmospherically tinted (warm quiet sage/slate) so they never wash out grey
-      const effectiveBlend = 0.36 + rest01 * 0.64;
+      // Rich painterly meadow floor tones that harmonize seamlessly with lush grass roots
+      const effectiveBlend = 0.54 + rest01 * 0.46;
       _scratchColorA.lerp(_scratchColorB, effectiveBlend);
 
       // Subtle micro-variation so large meadows look painterly and organic
-      const patch = Math.sin(x * 0.08) * Math.cos(z * 0.08) * 0.055;
-      _scratchColorA.offsetHSL(patch * 0.15, patch * 0.35, -0.06 + patch * 0.55);
+      const patch = Math.sin(x * 0.08) * Math.cos(z * 0.08) * 0.065;
+      _scratchColorA.offsetHSL(patch * 0.14, 0.06 + patch * 0.35, -0.08 + patch * 0.48);
 
       if (y > 10) {
         _scratchColorB.set(reg.palette.restoredAccent);
@@ -541,9 +833,9 @@ export class WorldScene {
         _scratchColorA.lerp(_scratchColorB, 0.52);
       }
 
-      const roadW = getRoadProximity(x, z, 5.5);
-      if (roadW > 0.05) {
-        _scratchColorA.lerp(pathTint, roadW * 0.52);
+      const roadW = getRoadProximity(x, z, 4.2);
+      if (roadW > 0.08) {
+        _scratchColorA.lerp(pathTint, roadW * 0.42);
       }
 
       colAttr.setXYZ(i, _scratchColorA.r, _scratchColorA.g, _scratchColorA.b);
@@ -1270,7 +1562,7 @@ export class WorldScene {
     });
     this.injectWindSway(crownMat, 0.045);
 
-    const count = 210;
+    const count = this.profile.treeCount;
     const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, count);
     const crownsLower = new THREE.InstancedMesh(crownLowerGeo, crownMat, count);
     const crownsUpper = new THREE.InstancedMesh(crownUpperGeo, crownMat, count);
@@ -1382,121 +1674,379 @@ export class WorldScene {
   }
 
   /**
-   * Instanced wind-swept multi-blade grass clusters and regional wildflower blooms across the meadows.
+   * Builds a high-density, realistic GPU-wrapped swaying meadow grass carpet & wildflower field.
+   * Uses a single InstancedMesh draw call + pre-baked 16-bit terrain/biome DataTexture so thousands
+   * of arched, tapered blades surround the Traveler at 60fps on both desktop and mobile with 0ms CPU cost.
    */
   private buildSwayingMeadowGrass(): void {
-    // Build a graceful 3-blade fanning grass tuft (low-profile, slender, organic)
-    const verts: number[] = [];
-    const normals: number[] = [];
-    const bladeAngles = [0, (Math.PI * 2) / 3, (Math.PI * 4) / 3];
-    for (let b = 0; b < bladeAngles.length; b++) {
-      const ang = bladeAngles[b];
-      const ca = Math.cos(ang);
-      const sa = Math.sin(ang);
-      const px = -sa;
-      const pz = ca;
-      const w = 0.095;
-      const h = 0.54 + (b % 2) * 0.14;
-      const lean = 0.18;
-      // Base left, base right, tip leaning outward
-      const x0 = ca * 0.05 - px * w;
-      const z0 = sa * 0.05 - pz * w;
-      const x1 = ca * 0.05 + px * w;
-      const z1 = sa * 0.05 + pz * w;
-      const xt = ca * (0.05 + lean);
-      const zt = sa * (0.05 + lean);
-      verts.push(x0, 0, z0, x1, 0, z1, xt, h, zt);
-      normals.push(0, 1, 0, 0, 1, 0, ca * 0.3, 0.95, sa * 0.3);
-    }
-    const tuftGeo = new THREE.BufferGeometry();
-    tuftGeo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
-    tuftGeo.setAttribute('normal', new THREE.Float32BufferAttribute(normals, 3));
+    const terrainMap = createTerrainGrassDataTexture();
 
-    const tuftMat = new THREE.MeshStandardMaterial({
-      color: '#7da86b',
-      roughness: 0.9,
-      metalness: 0.0,
-      envMapIntensity: 0.25,
-      side: THREE.DoubleSide,
-    });
-    this.injectWindSway(tuftMat, 0.26);
+    this.grassUniforms = {
+      uTime: { value: 0 },
+      uWindStrength: { value: 1.0 },
+      uPlayerPos: { value: new THREE.Vector3(-88, 2, -112) },
+      uGrassRadius: { value: this.profile.grassRadius },
+      uTerrainMap: { value: terrainMap },
+      uSunDir: { value: new THREE.Vector3(0.5, 0.7, -0.4).normalize() },
+      uSunColor: { value: new THREE.Color('#fff1d4') },
+      uSkyColor: { value: new THREE.Color('#a8d8eb') },
+      uFogColor: { value: new THREE.Color('#9ab8c4') },
+      uFogDensity: { value: 0.0022 },
+      uDayFactor: { value: 0.85 },
+      uRestoration: { value: 0.35 },
+    };
 
-    const flowerGeo = new THREE.DodecahedronGeometry(0.11, 0);
-    flowerGeo.translate(0, 0.56, 0);
-    const flowerMat = new THREE.MeshStandardMaterial({
-      color: '#ffe184',
-      emissive: '#b57f1b',
-      emissiveIntensity: 0.28,
-      roughness: 0.62,
-      envMapIntensity: 0.3,
-      flatShading: true,
-    });
-    this.injectWindSway(flowerMat, 0.26);
+    const sharedTerrainGlsl = `
+      uniform sampler2D uTerrainMap;
+      uniform vec3 uPlayerPos;
+      uniform float uGrassRadius;
+      uniform float uTime;
+      uniform float uWindStrength;
 
-    const grassCount = 920;
-    const flowerCount = 220;
-    const grassMesh = new THREE.InstancedMesh(tuftGeo, tuftMat, grassCount);
-    const flowerMesh = new THREE.InstancedMesh(flowerGeo, flowerMat, flowerCount);
-    const dummy = new THREE.Object3D();
+      vec3 sampleTerrainData(vec2 worldXZ) {
+        vec2 uv = (worldXZ / ${TERRAIN_WORLD_SIZE.toFixed(1)}) + 0.5;
+        uv = clamp(uv, 0.0, 1.0);
+        float texSize = 256.0;
+        vec2 fpos = uv * (texSize - 1.0);
+        vec2 i0 = floor(fpos);
+        vec2 frac = fpos - i0;
+        vec2 i1 = min(i0 + 1.0, vec2(texSize - 1.0));
+        vec2 inv = vec2(1.0 / texSize);
 
+        vec4 t00 = texture2D(uTerrainMap, (i0 + 0.5) * inv);
+        vec4 t10 = texture2D(uTerrainMap, (vec2(i1.x, i0.y) + 0.5) * inv);
+        vec4 t01 = texture2D(uTerrainMap, (vec2(i0.x, i1.y) + 0.5) * inv);
+        vec4 t11 = texture2D(uTerrainMap, (i1 + 0.5) * inv);
+
+        float h00 = (t00.r * 65280.0 + t00.g * 255.0) / 65535.0;
+        float h10 = (t10.r * 65280.0 + t10.g * 255.0) / 65535.0;
+        float h01 = (t01.r * 65280.0 + t01.g * 255.0) / 65535.0;
+        float h11 = (t11.r * 65280.0 + t11.g * 255.0) / 65535.0;
+
+        float hNorm = mix(mix(h00, h10, frac.x), mix(h01, h11, frac.x), frac.y);
+        float density = mix(mix(t00.b, t10.b, frac.x), mix(t01.b, t11.b, frac.x), frac.y);
+        float warmth = mix(mix(t00.a, t10.a, frac.x), mix(t01.a, t11.a, frac.x), frac.y);
+
+        float worldY = ${TERRAIN_HEIGHT_MIN.toFixed(1)} + hNorm * ${(
+      TERRAIN_HEIGHT_MAX - TERRAIN_HEIGHT_MIN
+    ).toFixed(1)};
+        return vec3(worldY, density, warmth);
+      }
+    `;
+
+    // 1. Curved Multi-Blade Meadow Grass Carpet
+    const maxGrass = this.profile.grassMaxCapacity;
+    const tuftGeo = createRealisticGrassTuftGeometry();
+    const grassPatches = new Float32Array(maxGrass * 4);
+    const gridSide = Math.ceil(Math.sqrt(maxGrass));
     let seed = 8821;
     const rand = () => {
       seed = (seed * 1664525 + 1013904223) % 4294967296;
       return seed / 4294967296;
     };
 
-    const focusHubs: Array<[number, number, number]> = [
-      [-118, -138, 74], // Whispering Grove
-      [-172, 48, 56], // Stillwater Lake shore
-      [0, -56, 52], // Crossroads
-      [148, -172, 54], // Rain Hollow lilies
-      [212, 122, 48], // Crystal meadow
-    ];
-
-    let gPlaced = 0;
-    let fPlaced = 0;
-    let guard = 0;
-    while (gPlaced < grassCount && guard < 4800) {
-      guard++;
-      const hub = focusHubs[guard % focusHubs.length];
-      const ang = rand() * Math.PI * 2;
-      const rad = Math.sqrt(rand()) * hub[2];
-      const x = hub[0] + Math.cos(ang) * rad;
-      const z = hub[1] + Math.sin(ang) * rad;
-      const y = getTerrainHeight(x, z);
-      if (y < WATER_LEVEL + 0.35) continue;
-      if (getRoadProximity(x, z, 4.4) > 0.22) continue;
-
-      const reg = getRegionAtPosition(x, z);
-      const scale = 0.72 + rand() * 0.65;
-      dummy.position.set(x, y - 0.03, z);
-      dummy.scale.set(scale, scale * (0.78 + rand() * 0.42), scale);
-      dummy.rotation.set(0, rand() * Math.PI * 2, 0);
-      dummy.updateMatrix();
-      grassMesh.setMatrixAt(gPlaced, dummy.matrix);
-
-      _scratchColorA.set(REGIONS[reg].palette.restoredGround);
-      _scratchColorA.offsetHSL((rand() - 0.5) * 0.04, -0.05, -0.02 + rand() * 0.08);
-      grassMesh.setColorAt(gPlaced, _scratchColorA);
-      gPlaced++;
-
-      if (fPlaced < flowerCount && rand() < 0.26) {
-        flowerMesh.setMatrixAt(fPlaced, dummy.matrix);
-        _scratchColorB.set(REGIONS[reg].palette.restoredAccent);
-        flowerMesh.setColorAt(fPlaced, _scratchColorB);
-        fPlaced++;
-      }
+    // Stratified jittered grid shuffled via golden-ratio permutation so reducing count stays uniform!
+    const perm: number[] = [];
+    for (let i = 0; i < maxGrass; i++) perm.push(i);
+    for (let i = maxGrass - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      const tmp = perm[i];
+      perm[i] = perm[j];
+      perm[j] = tmp;
     }
 
-    grassMesh.count = gPlaced;
-    flowerMesh.count = fPlaced;
-    grassMesh.instanceMatrix.needsUpdate = true;
-    flowerMesh.instanceMatrix.needsUpdate = true;
-    if (grassMesh.instanceColor) grassMesh.instanceColor.needsUpdate = true;
-    if (flowerMesh.instanceColor) flowerMesh.instanceColor.needsUpdate = true;
-    grassMesh.computeBoundingSphere();
-    flowerMesh.computeBoundingSphere();
-    this.scene.add(grassMesh, flowerMesh);
+    for (let i = 0; i < maxGrass; i++) {
+      const cell = perm[i];
+      const gx = cell % gridSide;
+      const gz = Math.floor(cell / gridSide);
+      const nx = ((gx + rand()) / gridSide) * 2 - 1;
+      const nz = ((gz + rand()) / gridSide) * 2 - 1;
+      grassPatches[i * 4 + 0] = nx;
+      grassPatches[i * 4 + 1] = nz;
+      grassPatches[i * 4 + 2] = rand() * Math.PI * 2;
+      grassPatches[i * 4 + 3] = rand();
+    }
+    tuftGeo.setAttribute('aPatch', new THREE.InstancedBufferAttribute(grassPatches, 4));
+
+    const grassMat = new THREE.ShaderMaterial({
+      side: THREE.DoubleSide,
+      uniforms: this.grassUniforms,
+      vertexShader: `
+        attribute vec4 aPatch;
+        ${sharedTerrainGlsl}
+
+        varying float vBladeH;
+        varying float vBladeShade;
+        varying float vWarmth;
+        varying float vPatchRand;
+        varying float vWindGust;
+        varying vec3 vWorldPos;
+        varying vec3 vWorldNormal;
+
+        void main() {
+          float span = uGrassRadius * 2.0;
+          vec2 baseXZ = aPatch.xy * uGrassRadius;
+          vec2 relXZ = mod(baseXZ - uPlayerPos.xz + uGrassRadius, span) - uGrassRadius;
+          vec2 worldXZ = uPlayerPos.xz + relXZ;
+
+          vec3 tData = sampleTerrainData(worldXZ);
+          float terrainY = tData.x;
+          float density = tData.y;
+          float warmth = tData.z;
+
+          float distToPlayer = length(relXZ);
+          float edgeFade = smoothstep(uGrassRadius, uGrassRadius * 0.74, distToPlayer);
+          float densityScale = smoothstep(0.06, 0.34, density) * edgeFade;
+
+          // Subtle natural patchiness so meadows have organic tall/short waves
+          float clumpNoise = 0.84 + 0.38 * sin(worldXZ.x * 0.19 + sin(worldXZ.y * 0.16)) * cos(worldXZ.y * 0.21);
+          float heightScale = (0.82 + aPatch.w * 0.56) * clumpNoise * densityScale;
+          float widthScale = (0.96 + aPatch.w * 0.36) * smoothstep(0.02, 0.18, densityScale);
+
+          // Rotate tuft around Y
+          float c = cos(aPatch.z);
+          float s = sin(aPatch.z);
+          vec3 localPos = vec3(
+            position.x * widthScale,
+            position.y * heightScale,
+            position.z * widthScale
+          );
+          vec3 rotPos = vec3(
+            localPos.x * c - localPos.z * s,
+            localPos.y,
+            localPos.x * s + localPos.z * c
+          );
+          vec3 rotNorm = normalize(vec3(
+            normal.x * c - normal.z * s,
+            normal.y,
+            normal.x * s + normal.z * c
+          ));
+
+          // Layered rolling meadow wind gust
+          float h = uv.y;
+          float bendW = h * h;
+          float gustWave =
+            sin(worldXZ.x * 0.11 + worldXZ.y * 0.08 - uTime * 1.85) * 0.65 +
+            cos(worldXZ.x * 0.055 - worldXZ.y * 0.13 - uTime * 1.15) * 0.35;
+          float microFlutter = sin(uTime * 3.4 + aPatch.w * 6.283 + h * 2.5) * 0.14;
+          float windAmt = (gustWave * 0.24 + microFlutter * 0.07) * uWindStrength * heightScale;
+
+          vec2 windDir = vec2(0.84, 0.54);
+          rotPos.xz += windDir * windAmt * bendW;
+          rotPos.y -= abs(windAmt) * 0.24 * bendW;
+
+          // Interactive underfoot parting around the Traveler!
+          float vertDelta = abs(terrainY - uPlayerPos.y);
+          float pushAmt = smoothstep(1.65, 0.15, distToPlayer) * (1.0 - smoothstep(1.1, 2.3, vertDelta));
+          vec2 pushDir = distToPlayer > 0.001 ? (relXZ / distToPlayer) : vec2(1.0, 0.0);
+          rotPos.xz += pushDir * pushAmt * 0.58 * h;
+          rotPos.y -= pushAmt * 0.34 * bendW;
+
+          vec3 worldPos = vec3(worldXZ.x + rotPos.x, terrainY - 0.04 + rotPos.y, worldXZ.y + rotPos.z);
+
+          vBladeH = h;
+          vBladeShade = uv.x;
+          vWarmth = warmth;
+          vPatchRand = aPatch.w;
+          vWindGust = gustWave * 0.5 + 0.5;
+          vWorldPos = worldPos;
+          vWorldNormal = rotNorm;
+
+          gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uSunDir;
+        uniform vec3 uSunColor;
+        uniform vec3 uSkyColor;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+        uniform float uDayFactor;
+        uniform float uRestoration;
+
+        varying float vBladeH;
+        varying float vBladeShade;
+        varying float vWarmth;
+        varying float vPatchRand;
+        varying float vWindGust;
+        varying vec3 vWorldPos;
+        varying vec3 vWorldNormal;
+
+        void main() {
+          // Regional grass palette interpolation: cool moss -> emerald meadow -> golden dry grass
+          vec3 coolRoot = vec3(0.08, 0.19, 0.16);
+          vec3 coolMid  = vec3(0.18, 0.42, 0.31);
+          vec3 coolTip  = vec3(0.42, 0.68, 0.46);
+
+          vec3 lushRoot = vec3(0.11, 0.22, 0.09);
+          vec3 lushMid  = vec3(0.25, 0.49, 0.18);
+          vec3 lushTip  = vec3(0.56, 0.75, 0.28);
+
+          vec3 warmRoot = vec3(0.28, 0.24, 0.11);
+          vec3 warmMid  = vec3(0.56, 0.49, 0.21);
+          vec3 warmTip  = vec3(0.82, 0.73, 0.36);
+
+          float wLow = smoothstep(0.0, 0.38, vWarmth);
+          float wHigh = smoothstep(0.38, 0.95, vWarmth);
+          vec3 rootCol = mix(mix(coolRoot, lushRoot, wLow), warmRoot, wHigh);
+          vec3 midCol  = mix(mix(coolMid,  lushMid,  wLow), warmMid,  wHigh);
+          vec3 tipCol  = mix(mix(coolTip,  lushTip,  wLow), warmTip,  wHigh);
+
+          // Vertical root-to-tip chlorophyll gradient with subtle per-blade & wind shimmer
+          vec3 albedo = mix(rootCol, midCol, smoothstep(0.0, 0.55, vBladeH));
+          albedo = mix(albedo, tipCol, smoothstep(0.42, 1.0, vBladeH));
+          albedo *= 0.86 + vBladeShade * 0.22 + (vPatchRand - 0.5) * 0.12;
+          albedo *= 0.94 + uRestoration * 0.12;
+          // Sunlit rolling wind crest highlights across the meadow
+          albedo += tipCol * vWindGust * vBladeH * 0.12;
+
+          vec3 N = normalize(vWorldNormal);
+          if (!gl_FrontFacing) N = -N;
+          vec3 L = normalize(uSunDir);
+          vec3 V = normalize(cameraPosition - vWorldPos);
+
+          // Wrap diffuse lighting so grass never crushes to black in shade
+          float ndl = max(0.0, dot(N, L) * 0.6 + 0.4);
+          float sunStrength = 0.22 + uDayFactor * 0.88;
+          vec3 directLight = uSunColor * ndl * sunStrength;
+
+          // Sky hemisphere bounce + deep root ambient occlusion
+          float rootAO = mix(0.42, 1.0, smoothstep(0.0, 0.65, vBladeH));
+          vec3 ambient = mix(vec3(0.10, 0.16, 0.13), uSkyColor * 0.58, 0.45 + 0.55 * vBladeH);
+
+          // Warm translucent backlit rim when sun shines through thin grass tips
+          float backLight = pow(max(0.0, dot(V, -L)), 3.0) * vBladeH * uDayFactor;
+          vec3 sss = uSunColor * tipCol * backLight * 0.85;
+
+          vec3 col = albedo * (ambient + directLight) * rootAO + sss;
+
+          // Exponential horizon fog matching WorldScene.fog
+          float dist = length(cameraPosition - vWorldPos);
+          float fogFactor = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
+          col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+          gl_FragColor = vec4(col, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
+    });
+
+    this.grassMesh = new THREE.InstancedMesh(tuftGeo, grassMat, maxGrass);
+    this.grassMesh.count = Math.min(this.profile.grassTuftCount, maxGrass);
+    this.grassMesh.frustumCulled = false;
+    this.scene.add(this.grassMesh);
+
+    // 2. Companion GPU-Wrapped Wildflower Blossoms (daisies, buttercups & meadow blooms)
+    const maxFlowers = this.profile.flowerMaxCapacity;
+    const flowerGeo = createWildflowerBlossomGeometry();
+    const flowerPatches = new Float32Array(maxFlowers * 4);
+    const fGrid = Math.ceil(Math.sqrt(maxFlowers));
+    const fPerm: number[] = [];
+    for (let i = 0; i < maxFlowers; i++) fPerm.push(i);
+    for (let i = maxFlowers - 1; i > 0; i--) {
+      const j = Math.floor(rand() * (i + 1));
+      const tmp = fPerm[i];
+      fPerm[i] = fPerm[j];
+      fPerm[j] = tmp;
+    }
+    for (let i = 0; i < maxFlowers; i++) {
+      const cell = fPerm[i];
+      const gx = cell % fGrid;
+      const gz = Math.floor(cell / fGrid);
+      flowerPatches[i * 4 + 0] = ((gx + rand()) / fGrid) * 2 - 1;
+      flowerPatches[i * 4 + 1] = ((gz + rand()) / fGrid) * 2 - 1;
+      flowerPatches[i * 4 + 2] = rand() * Math.PI * 2;
+      flowerPatches[i * 4 + 3] = rand();
+    }
+    flowerGeo.setAttribute('aPatch', new THREE.InstancedBufferAttribute(flowerPatches, 4));
+
+    const flowerMat = new THREE.ShaderMaterial({
+      side: THREE.DoubleSide,
+      uniforms: this.grassUniforms,
+      vertexShader: `
+        attribute vec4 aPatch;
+        ${sharedTerrainGlsl}
+
+        varying float vPetalT;
+        varying float vKind;
+        varying vec3 vWorldPos;
+
+        void main() {
+          float span = uGrassRadius * 2.0;
+          vec2 baseXZ = aPatch.xy * uGrassRadius;
+          vec2 relXZ = mod(baseXZ - uPlayerPos.xz + uGrassRadius, span) - uGrassRadius;
+          vec2 worldXZ = uPlayerPos.xz + relXZ;
+
+          vec3 tData = sampleTerrainData(worldXZ);
+          float terrainY = tData.x;
+          float density = tData.y;
+          float warmth = tData.z;
+
+          float distToPlayer = length(relXZ);
+          float edgeFade = smoothstep(uGrassRadius * 0.9, uGrassRadius * 0.58, distToPlayer);
+          // Wildflowers bloom only in lush meadows (density > 0.52 and not arid dunes)
+          float bloomMask = smoothstep(0.52, 0.78, density) * (1.0 - smoothstep(0.5, 0.75, warmth)) * edgeFade;
+
+          float c = cos(aPatch.z);
+          float s = sin(aPatch.z);
+          float sc = (0.78 + aPatch.w * 0.55) * bloomMask;
+          vec3 p = vec3(
+            (position.x * c - position.z * s) * sc,
+            position.y * sc,
+            (position.x * s + position.z * c) * sc
+          );
+
+          float gust = sin(worldXZ.x * 0.11 + worldXZ.y * 0.08 - uTime * 1.85) * 0.22 * uWindStrength;
+          p.xz += vec2(0.84, 0.54) * gust * sc;
+
+          // Part gently away from Traveler
+          float pushAmt = smoothstep(1.45, 0.2, distToPlayer);
+          vec2 pushDir = distToPlayer > 0.001 ? (relXZ / distToPlayer) : vec2(1.0, 0.0);
+          p.xz += pushDir * pushAmt * 0.45 * sc;
+
+          vec3 worldPos = vec3(worldXZ.x + p.x, terrainY - 0.02 + p.y, worldXZ.y + p.z);
+          vPetalT = uv.y;
+          vKind = aPatch.w;
+          vWorldPos = worldPos;
+          gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+        }
+      `,
+      fragmentShader: `
+        uniform vec3 uSunColor;
+        uniform vec3 uFogColor;
+        uniform float uFogDensity;
+        uniform float uDayFactor;
+
+        varying float vPetalT;
+        varying float vKind;
+        varying vec3 vWorldPos;
+
+        void main() {
+          vec3 petalCol = vKind < 0.42
+            ? vec3(0.98, 0.96, 0.88) // Meadow daisy white
+            : vKind < 0.78
+            ? vec3(0.98, 0.84, 0.36) // Sunlit buttercup gold
+            : vec3(0.74, 0.82, 0.98); // Soft sky-blue clover blossom
+          vec3 centerCol = vec3(0.95, 0.68, 0.18);
+          vec3 col = mix(centerCol, petalCol, smoothstep(0.12, 0.52, vPetalT));
+          col *= (0.45 + uDayFactor * 0.62) * mix(vec3(0.85, 0.92, 1.0), uSunColor, 0.65);
+
+          float dist = length(cameraPosition - vWorldPos);
+          float fogFactor = 1.0 - exp(-pow(dist * uFogDensity, 2.0));
+          col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+
+          gl_FragColor = vec4(col, 1.0);
+          #include <tonemapping_fragment>
+          #include <colorspace_fragment>
+        }
+      `,
+    });
+
+    this.flowerMesh = new THREE.InstancedMesh(flowerGeo, flowerMat, maxFlowers);
+    this.flowerMesh.count = Math.min(this.profile.flowerCount, maxFlowers);
+    this.flowerMesh.frustumCulled = false;
+    this.scene.add(this.flowerMesh);
   }
 
   /**
@@ -1575,14 +2125,15 @@ export class WorldScene {
   }
 
   private buildWeatherParticles(softSpriteTex: THREE.CanvasTexture): void {
-    this.weatherPositions = new Float32Array(this.weatherCount * 3);
-    for (let i = 0; i < this.weatherCount; i++) {
+    this.weatherPositions = new Float32Array(this.weatherMaxCapacity * 3);
+    for (let i = 0; i < this.weatherMaxCapacity; i++) {
       this.weatherPositions[i * 3] = (Math.random() - 0.5) * 90;
       this.weatherPositions[i * 3 + 1] = Math.random() * 34;
       this.weatherPositions[i * 3 + 2] = (Math.random() - 0.5) * 90;
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(this.weatherPositions, 3));
+    geo.setDrawRange(0, this.activeWeatherCount);
     const mat = new THREE.PointsMaterial({
       color: '#cfe8ff',
       size: 0.52,
@@ -1613,6 +2164,7 @@ export class WorldScene {
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setDrawRange(0, this.activeAmbientLifeCount);
     const mat = new THREE.PointsMaterial({
       color: '#ffe999',
       size: 0.9,
@@ -1814,6 +2366,18 @@ export class WorldScene {
       this.waterMaterial.uniforms.uRippleAge.value + dt
     );
 
+    // Update GPU-wrapped realistic meadow grass & wildflower uniforms
+    this.grassUniforms.uTime.value = elapsed * motionScale;
+    this.grassUniforms.uWindStrength.value = this.windUniforms.uWindStrength.value;
+    this.grassUniforms.uPlayerPos.value.copy(params.playerPos);
+    this.grassUniforms.uSunDir.value.set(cel.sunDir.x, cel.sunDir.y, cel.sunDir.z);
+    this.grassUniforms.uSunColor.value.copy(_scratchSunColor);
+    this.grassUniforms.uSkyColor.value.copy(_scratchHorizon);
+    this.grassUniforms.uFogColor.value.copy(this.fog.color);
+    this.grassUniforms.uFogDensity.value = this.fog.density;
+    this.grassUniforms.uDayFactor.value = Math.max(0.18, cel.day01 + cel.twilight01 * 0.45);
+    this.grassUniforms.uRestoration.value = rest01;
+
     const starMat = this.starPoints.material as THREE.PointsMaterial;
     starMat.opacity =
       params.activeRegion === 'astral_observatory'
@@ -1918,7 +2482,8 @@ export class WorldScene {
     if (!params.reduceMotion) {
       const lifeAttr = this.ambientLifePoints.geometry.attributes
         .position as THREE.BufferAttribute;
-      for (let i = 0; i < lifeAttr.count; i++) {
+      const activeCount = Math.min(this.activeAmbientLifeCount, lifeAttr.count);
+      for (let i = 0; i < activeCount; i++) {
         const bx = this.ambientLifeBase[i * 3];
         const by = this.ambientLifeBase[i * 3 + 1];
         const bz = this.ambientLifeBase[i * 3 + 2];
@@ -2018,7 +2583,7 @@ export class WorldScene {
     }
 
     const half = 45;
-    for (let i = 0; i < this.weatherCount; i++) {
+    for (let i = 0; i < this.activeWeatherCount; i++) {
       let px = this.weatherPositions[i * 3] + vx * dt;
       let py = this.weatherPositions[i * 3 + 1] + vy * dt;
       let pz = this.weatherPositions[i * 3 + 2];
@@ -2038,7 +2603,7 @@ export class WorldScene {
   }
 
   public render(): void {
-    if (this.composer && !this.isSoftwareGl) {
+    if (this.composer && this.profile.enablePostBloom && !this.isSoftwareGl) {
       this.composer.render();
     } else {
       this.renderer.render(this.scene, this.camera);

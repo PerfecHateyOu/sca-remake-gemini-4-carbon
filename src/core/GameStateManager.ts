@@ -25,6 +25,7 @@ import {
   REGIONS,
 } from './regions';
 import { createInitialGameState } from './saveSystem';
+import { BEGINNING_BOSS_ID } from './tutorialAndBoss';
 import {
   EmotionId,
   GameSaveState,
@@ -362,8 +363,8 @@ export class GameStateManager {
     if (!already) {
       this.state.restoredConduits.push(regionId);
     }
-    if (regionId === 'whispering_grove' && this.state.onboardingStep < 5) {
-      this.state.onboardingStep = 5;
+    if (regionId === 'whispering_grove' && this.state.onboardingStep < 6) {
+      this.state.onboardingStep = 6;
     }
 
     let triggeredSoundCoreEnding = false;
@@ -415,6 +416,42 @@ export class GameStateManager {
     this.syncQuests(changes);
     this.emit();
     return changes;
+  }
+
+  public defeatBoss(bossId: string, xpReward: number): {
+    alreadyDefeated: boolean;
+    changes: StateChangeSummary;
+  } {
+    const alreadyDefeated = this.state.defeatedBosses.includes(bossId);
+    if (!alreadyDefeated) {
+      this.state.defeatedBosses.push(bossId);
+    }
+    if (bossId === BEGINNING_BOSS_ID && this.state.onboardingStep < 5) {
+      this.state.onboardingStep = 5;
+    }
+    const changes = this.grantXpAndSync(alreadyDefeated ? 0 : xpReward);
+    this.syncQuests(changes);
+    this.emit();
+    return { alreadyDefeated, changes };
+  }
+
+  public markStoryPrologueSeen(): void {
+    if (!this.state.storyPrologueSeen) {
+      this.state.storyPrologueSeen = true;
+      this.emit();
+    }
+  }
+
+  public setTutorialSkipped(skipped: boolean): void {
+    this.state.tutorialSkipped = skipped;
+    this.emit();
+  }
+
+  public advanceOnboardingStep(minStep: number): void {
+    if (this.state.onboardingStep < minStep) {
+      this.state.onboardingStep = minStep;
+      this.emit();
+    }
   }
 
   public collectMemory(memoryId: string): StateChangeSummary {

@@ -1,4 +1,5 @@
 import { QUEST_DEFINITIONS } from './quests';
+import { BEGINNING_BOSS_ID } from './tutorialAndBoss';
 import { GameSaveState } from './types';
 import { getTerrainHeight } from './worldData';
 
@@ -59,6 +60,8 @@ export function createInitialGameState(options: { prefersReducedMotion?: boolean
     playerYaw: Math.PI * 0.75,
     currentRegion: 'whispering_grove',
     onboardingStep: 0,
+    storyPrologueSeen: false,
+    tutorialSkipped: false,
     xp: 0,
     level: 1,
     equippedInstrument: 'warm_strings',
@@ -69,6 +72,7 @@ export function createInitialGameState(options: { prefersReducedMotion?: boolean
     attunedShrines: [],
     restoredConduits: [],
     resolvedSilences: [],
+    defeatedBosses: [],
     collectedShards: {},
     collectedMemories: [],
     completedEarTrials: [],
@@ -89,6 +93,11 @@ export function createInitialGameState(options: { prefersReducedMotion?: boolean
       guidingLight: false,
       reduceMotion,
       highContrastRipples: true,
+    },
+    controls: {
+      autoFollowCamera: true,
+      cameraSensitivity: 1.0,
+      graphicsQuality: 'auto',
     },
   };
 }
@@ -145,6 +154,13 @@ export function deserializeGameState(
       attunedShrines: Array.isArray(parsed.attunedShrines) ? [...parsed.attunedShrines] : [],
       restoredConduits: Array.isArray(parsed.restoredConduits) ? [...parsed.restoredConduits] : [],
       resolvedSilences: Array.isArray(parsed.resolvedSilences) ? [...parsed.resolvedSilences] : [],
+      defeatedBosses: Array.isArray(parsed.defeatedBosses)
+        ? [...parsed.defeatedBosses]
+        : Array.isArray(parsed.restoredConduits) && parsed.restoredConduits.includes('whispering_grove')
+          ? [BEGINNING_BOSS_ID]
+          : [],
+      storyPrologueSeen: Boolean(parsed.storyPrologueSeen),
+      tutorialSkipped: Boolean(parsed.tutorialSkipped),
       collectedShards:
         parsed.collectedShards && typeof parsed.collectedShards === 'object'
           ? { ...parsed.collectedShards }
@@ -165,6 +181,10 @@ export function deserializeGameState(
       accessibility: {
         ...base.accessibility,
         ...(parsed.accessibility ?? {}),
+      },
+      controls: {
+        ...base.controls,
+        ...(parsed.controls ?? {}),
       },
     };
   } catch {

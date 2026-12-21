@@ -1,54 +1,76 @@
-export interface TouchControlCallbacks {
-  onMove: (nx: number, ny: number) => void;
+export interface TouchCallbacks {
+  onMove: (normX: number, normY: number) => void;
   onJumpState: (held: boolean) => void;
   onToggleSprint: () => boolean;
   onInteract: () => void;
   onPulse: () => void;
+  onRecenterCamera: () => void;
 }
 
-/**
- * Responsive virtual thumbstick + traversal buttons for touch devices
- * (and optionally toggleable on desktop/hybrid screens).
- */
 export class TouchControls {
   private readonly root: HTMLDivElement;
-  private readonly stickZone: HTMLDivElement;
-  private readonly knob: HTMLDivElement;
-  private sprintBtn!: HTMLButtonElement;
+  private readonly joyZone: HTMLDivElement;
+  private readonly joyKnob: HTMLDivElement;
+  private readonly sprintBtn: HTMLButtonElement;
+  private userEnabled = false;
+  private gameplayActive = false;
   private activePointerId: number | null = null;
-  private visible = false;
+  private joyOrigin = { x: 0, y: 0 };
 
-  constructor(parent: HTMLElement, private readonly callbacks: TouchControlCallbacks) {
+  constructor(container: HTMLElement, private readonly cb: TouchCallbacks) {
     this.root = document.createElement('div');
     this.root.className = 'touch-layer';
-    this.root.style.display = 'none';
 
-    this.stickZone = document.createElement('div');
-    this.stickZone.className = 'touch-joystick-zone';
-    this.stickZone.setAttribute('aria-label', 'Movement Virtual Thumbstick');
+    this.joyZone = document.createElement('div');
+    this.joyZone.className = 'touch-joystick-zone';
+    this.joyZone.setAttribute('aria-label', 'Virtual movement joystick');
 
-    this.knob = document.createElement('div');
-    this.knob.className = 'touch-joystick-knob';
-    this.stickZone.appendChild(this.knob);
+    this.joyKnob = document.createElement('div');
+    this.joyKnob.className = 'touch-joystick-knob';
+    this.joyZone.appendChild(this.joyKnob);
 
-    const cluster = document.createElement('div');
-    cluster.className = 'touch-action-cluster';
+    const actions = document.createElement('div');
+    actions.className = 'touch-action-cluster';
+
+    const recenterBtn = document.createElement('button');
+    recenterBtn.type = 'button';
+    recenterBtn.className = 'touch-action-btn touch-recenter-btn';
+    recenterBtn.textContent = 'Center Cam';
+    recenterBtn.setAttribute('aria-label', 'Recenter Camera Behind Traveler');
+    recenterBtn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+    });
+    recenterBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.cb.onRecenterCamera();
+    });
 
     const interactBtn = document.createElement('button');
     interactBtn.type = 'button';
-    interactBtn.className = 'touch-action-btn';
+    interactBtn.className = 'touch-action-btn touch-interact-btn';
     interactBtn.textContent = 'Interact';
-    interactBtn.addEventListener('click', () => this.callbacks.onInteract());
+    interactBtn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+    });
+    interactBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.cb.onInteract();
+    });
 
     const jumpBtn = document.createElement('button');
     jumpBtn.type = 'button';
     jumpBtn.className = 'touch-action-btn';
-    jumpBtn.textContent = 'Jump / Glide';
+    jumpBtn.textContent = 'Jump';
     jumpBtn.addEventListener('pointerdown', (e) => {
       e.preventDefault();
-      this.callbacks.onJumpState(true);
+      e.stopPropagation();
+      jumpBtn.classList.add('active');
+      this.cb.onJumpState(true);
     });
-    const endJump = () => this.callbacks.onJumpState(false);
+    const endJump = () => {
+      jumpBtn.classList.remove('active');
+      this.cb.onJumpState(false);
+    };
     jumpBtn.addEventListener('pointerup', endJump);
     jumpBtn.addEventListener('pointercancel', endJump);
     jumpBtn.addEventListener('pointerleave', endJump);
@@ -57,8 +79,12 @@ export class TouchControls {
     this.sprintBtn.type = 'button';
     this.sprintBtn.className = 'touch-action-btn';
     this.sprintBtn.textContent = 'Sprint';
-    this.sprintBtn.addEventListener('click', () => {
-      const active = this.callbacks.onToggleSprint();
+    this.sprintBtn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+    });
+    this.sprintBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const active = this.cb.onToggleSprint();
       this.sprintBtn.classList.toggle('active', active);
     });
 
@@ -66,69 +92,104 @@ export class TouchControls {
     pulseBtn.type = 'button';
     pulseBtn.className = 'touch-action-btn';
     pulseBtn.textContent = 'Pulse';
-    pulseBtn.addEventListener('click', () => this.callbacks.onPulse());
+    pulseBtn.addEventListener('pointerdown', (e) => {
+      e.stopPropagation();
+    });
+    pulseBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.cb.onPulse();
+    });
 
-    cluster.append(interactBtn, jumpBtn, this.sprintBtn, pulseBtn);
-    this.root.append(this.stickZone, cluster);
-    parent.appendChild(this.root);
+    actions.append(recenterBtn, interactBtn, jumpBtn, this.sprintBtn, pulseBtn);
+    this.root.append(this.joyZone, actions);
+    container.appendChild(this.root);
 
-    this.bindStickEvents();
+    this.bindJoystick();
 
-    // Auto-enable on coarse pointer / touch screens
-    const isTouchDevice =
-      'ontouchstart' in window ||
-      navigator.maxTouchPoints > 0 ||
-      (window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
-    this.setVisible(isTouchDevice);
+    // Auto-enable on coarse-pointer / touch-first devices
+    const isTouchPrimary =
+      (typeof window !== 'undefined' &&
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(pointer: coarse)').matches) ||
+      (typeof navigator !== 'undefined' &&
+        navigator.maxTouchPoints > 0 &&
+        Math.min(window.innerWidth, window.innerHeight) <= 920);
+    this.userEnabled = isTouchPrimary;
+    this.syncVisibility();
   }
 
-  private bindStickEvents(): void {
-    const maxRadius = 38;
+  private bindJoystick(): void {
+    const maxRadius = 36;
 
-    const updateFromEvent = (clientX: number, clientY: number) => {
-      const rect = this.stickZone.getBoundingClientRect();
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      let dx = clientX - cx;
-      let dy = clientY - cy;
-      const dist = Math.hypot(dx, dy);
-      if (dist > maxRadius) {
-        dx = (dx / dist) * maxRadius;
-        dy = (dy / dist) * maxRadius;
-      }
-      this.knob.style.transform = `translate(${dx}px, ${dy}px)`;
-      this.callbacks.onMove(dx / maxRadius, dy / maxRadius);
-    };
-
-    this.stickZone.addEventListener('pointerdown', (e) => {
+    this.joyZone.addEventListener('pointerdown', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       this.activePointerId = e.pointerId;
-      this.stickZone.setPointerCapture(e.pointerId);
-      updateFromEvent(e.clientX, e.clientY);
+      this.joyZone.setPointerCapture(e.pointerId);
+      const rect = this.joyZone.getBoundingClientRect();
+      this.joyOrigin = { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      this.updateStick(e.clientX, e.clientY, maxRadius);
     });
 
-    this.stickZone.addEventListener('pointermove', (e) => {
+    this.joyZone.addEventListener('pointermove', (e) => {
       if (e.pointerId !== this.activePointerId) return;
-      updateFromEvent(e.clientX, e.clientY);
+      e.stopPropagation();
+      this.updateStick(e.clientX, e.clientY, maxRadius);
     });
 
-    const resetStick = (e: PointerEvent) => {
+    const release = (e: PointerEvent) => {
       if (e.pointerId !== this.activePointerId) return;
       this.activePointerId = null;
-      this.knob.style.transform = 'translate(0px, 0px)';
-      this.callbacks.onMove(0, 0);
+      this.joyKnob.style.transform = 'translate(0px, 0px)';
+      this.cb.onMove(0, 0);
     };
 
-    this.stickZone.addEventListener('pointerup', resetStick);
-    this.stickZone.addEventListener('pointercancel', resetStick);
+    this.joyZone.addEventListener('pointerup', release);
+    this.joyZone.addEventListener('pointercancel', release);
   }
 
-  public setVisible(show: boolean): void {
-    this.visible = show;
-    this.root.style.display = show ? 'block' : 'none';
+  private updateStick(clientX: number, clientY: number, maxRadius: number): void {
+    const dx = clientX - this.joyOrigin.x;
+    const dy = clientY - this.joyOrigin.y;
+    const dist = Math.hypot(dx, dy);
+    const clamped = Math.min(maxRadius, dist);
+    const angle = Math.atan2(dy, dx);
+    const ox = Math.cos(angle) * clamped;
+    const oy = Math.sin(angle) * clamped;
+    this.joyKnob.style.transform = `translate(${ox}px, ${oy}px)`;
+    this.cb.onMove(ox / maxRadius, oy / maxRadius);
+  }
+
+  private syncVisibility(): void {
+    const shouldShow = this.userEnabled && this.gameplayActive;
+    this.root.style.display = shouldShow ? 'block' : 'none';
+    if (!shouldShow && this.activePointerId !== null) {
+      this.activePointerId = null;
+      this.joyKnob.style.transform = 'translate(0px, 0px)';
+      this.cb.onMove(0, 0);
+      this.cb.onJumpState(false);
+    }
+  }
+
+  /**
+   * Automatically hides touch controls during Title, Prologue, Boss, Map, and Settings screens.
+   */
+  public setGameplayActive(active: boolean): void {
+    if (this.gameplayActive === active) return;
+    this.gameplayActive = active;
+    this.syncVisibility();
+  }
+
+  public setVisible(v: boolean): void {
+    this.userEnabled = v;
+    this.syncVisibility();
   }
 
   public isVisible(): boolean {
-    return this.visible;
+    return this.userEnabled;
+  }
+
+  public isRenderedOnScreen(): boolean {
+    return this.userEnabled && this.gameplayActive;
   }
 }
