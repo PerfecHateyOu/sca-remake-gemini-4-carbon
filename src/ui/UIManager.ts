@@ -1,4 +1,10 @@
 import { SoundEngine, VisualSoundEvent } from '../audio/SoundEngine';
+import {
+  CompassTargetInput,
+  computeCelestialState,
+  computeCompassMarkers,
+  wrapAngleRad,
+} from '../core/atmosphere';
 import { GameStateManager } from '../core/GameStateManager';
 import {
   getSignatureMelodyForRegion,
@@ -54,6 +60,7 @@ export interface UIActions {
   onSaveNow: () => void;
   onInteractNearby: () => void;
   onTriggerPulse: () => void;
+  onCycleTimeOfDay: () => void;
   onFastTravelToWaystone: (regionId: RegionId) => void;
   onSetCompassFocus: (pos: { x: number; z: number } | null, label?: string) => void;
   onToggleTouchControls: () => boolean;
@@ -114,13 +121,19 @@ interface DialogueContext {
 export class UIManager {
   private modal: ActiveModalKind = 'title';
   private performKeysActive = false;
+  private zenModeActive = false;
 
   // Persistent DOM layers
   private readonly hudContainer: HTMLDivElement;
+  private readonly compassBar: HTMLDivElement;
+  private readonly compassTrack: HTMLDivElement;
+  private readonly regionArrivalBanner: HTMLDivElement;
+  private readonly zenRestoreBtn: HTMLButtonElement;
   private readonly centerPrompts: HTMLDivElement;
   private readonly interactBanner: HTMLDivElement;
   private readonly stoneDock: HTMLDivElement;
   private readonly modalHost: HTMLDivElement;
+  private readonly atmosphereOverlay: HTMLElement | null;
   private stoneButtons: Map<StoneId, HTMLButtonElement> = new Map();
 
   // Sub-tabs & working drafts
@@ -144,6 +157,8 @@ export class UIManager {
   private freePlayBuffer: StoneId[] = [];
   private toastMessage: string | null = null;
   private toastTimeoutId: number | null = null;
+  private regionArrivalTimeoutId: number | null = null;
+  private bloomFlashTimeoutId: number | null = null;
   private endingVariant: 'core' | 'epilogue' = 'core';
 
   private nearbyTarget: NearbyInteractable | null = null;
@@ -155,7 +170,28 @@ export class UIManager {
     private readonly sound: SoundEngine,
     private readonly actions: UIActions
   ) {
+    this.atmosphereOverlay = document.getElementById('atmosphere-overlay');
+
     this.hudContainer = document.createElement('div');
+
+    this.compassBar = document.createElement('div');
+    this.compassBar.className = 'hud-compass';
+    this.compassBar.setAttribute('aria-hidden', 'true');
+    this.compassTrack = document.createElement('div');
+    this.compassTrack.className = 'hud-compass-track';
+    this.compassBar.appendChild(this.compassTrack);
+    this.compassBar.style.display = 'none';
+
+    this.regionArrivalBanner = document.createElement('div');
+    this.regionArrivalBanner.className = 'region-arrival-banner';
+    this.regionArrivalBanner.setAttribute('aria-live', 'polite');
+
+    this.zenRestoreBtn = document.createElement('button');
+    this.zenRestoreBtn.type = 'button';
+    this.zenRestoreBtn.className = 'zen-restore-btn';
+    this.zenRestoreBtn.innerHTML = 'Show HUD <span class="kbd-tag">Z</span>';
+    this.zenRestoreBtn.addEventListener('click', () => this.toggleZenMode());
+
     this.centerPrompts = document.createElement('div');
     this.centerPrompts.className = 'hud-center-prompts';
 
@@ -173,6 +209,9 @@ export class UIManager {
 
     this.uiRoot.append(
       this.hudContainer,
+      this.compassBar,
+      this.regionArrivalBanner,
+      this.zenRestoreBtn,
       this.centerPrompts,
       this.interactBanner,
       this.stoneDock,
@@ -199,6 +238,126 @@ export class UIManager {
 
   public isMovementAllowed(): boolean {
     return this.modal === 'none' && !this.performKeysActive;
+  }
+
+  public startFromTitle(useContinue: boolean): void {
+    this.sound.unlockAndInit();
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    if (useContinue && hasSavedGame()) {
+      this.actions.onContinueGame();
+    } else {
+      this.actions.onStartNewGame();
+    }
+    this.modal = 'none';
+    this.syncBodyState();
+    this.renderAll();
+  }
+
+  public toggleZenMode(): void {
+    this.zenModeActive = !this.zenModeActive;
+    document.body.classList.toggle('hud-zen', this.zenModeActive);
+    this.sound.playUiSound('tab');
+  }
+
+  public showRegionArrival(regionId: RegionId): void {
+    const reg = REGIONS[regionId];
+    const mode = MUSICAL_MODES[reg.modeId];
+    this.regionArrivalBanner.innerHTML = `
+      <div class="region-arrival-rule"></div>
+      <div class="region-arrival-name">${reg.name}</div>
+      <div class="region-arrival-sub">${reg.emotionLabel} · ${mode.displayName}</div>
+    `;
+    this.regionArrivalBanner.classList.add('visible');
+
+    if (this.regionArrivalTimeoutId !== null) {
+      window.clearTimeout(this.regionArrivalTimeoutId);
+    }
+    this.regionArrivalTimeoutId = window.setTimeout(() => {
+      this.regionArrivalBanner.classList.remove('visible');
+    }, 3700);
+  }
+
+  public updateAtmosphereVignette(nearSilence01: number): void {
+    if (!this.atmosphereOverlay) return;
+    const clamped = Math.max(0, Math.min(1, nearSilence01));
+    this.atmosphereOverlay.style.setProperty('--hush-intensity', clamped.toFixed(3));
+  }
+
+  public triggerHarmonyScreenBloom(): void {
+    if (!this.atmosphereOverlay) return;
+    if (this.stateMgr.getState().accessibility.reduceMotion) return;
+    this.atmosphereOverlay.classList.remove('bloom-flash');
+    void this.atmosphereOverlay.offsetWidth;
+    this.atmosphereOverlay.classList.add('bloom-flash');
+    if (this.bloomFlashTimeoutId !== null) {
+      window.clearTimeout(this.bloomFlashTimeoutId);
+    }
+    this.bloomFlashTimeoutId = window.setTimeout(() => {
+      this.atmosphereOverlay?.classList.remove('bloom-flash');
+    }, 1500);
+  }
+
+  public updateHorizonCompass(
+    playerX: number,
+    playerZ: number,
+    cameraYaw: number,
+    targets: CompassTargetInput[]
+  ): void {
+    if (this.modal !== 'none') {
+      this.compassBar.style.display = 'none';
+      return;
+    }
+    this.compassBar.style.display = 'flex';
+
+    // Cardinal bearings relative to camera forward (-sin(yaw), -cos(yaw))
+    const fovHalf = 1.18;
+    const cardinals: Array<{ label: string; angle: number; isNorth?: boolean }> = [
+      { label: 'N', angle: 0, isNorth: true },
+      { label: 'NE', angle: Math.PI * 0.25 },
+      { label: 'E', angle: Math.PI * 0.5 },
+      { label: 'SE', angle: Math.PI * 0.75 },
+      { label: 'S', angle: Math.PI },
+      { label: 'SW', angle: -Math.PI * 0.75 },
+      { label: 'W', angle: -Math.PI * 0.5 },
+      { label: 'NW', angle: -Math.PI * 0.25 },
+    ];
+    // Player forward heading clockwise from North (-Z):
+    const headingRad = wrapAngleRad(-cameraYaw);
+
+    let html = '<div class="compass-center-notch"></div>';
+    for (const c of cardinals) {
+      const rel = wrapAngleRad(c.angle - headingRad);
+      if (Math.abs(rel) <= fovHalf) {
+        const pct = 50 + (rel / fovHalf) * 48;
+        html += `<span class="compass-cardinal ${c.isNorth ? 'north' : ''}" style="left:${pct.toFixed(1)}%">${c.label}</span>`;
+      }
+    }
+
+    const projected = computeCompassMarkers(playerX, playerZ, cameraYaw, targets, fovHalf);
+    for (const p of projected) {
+      const pct = 50 + p.offsetNorm * 46;
+      const showDist = p.kind === 'focus' || p.distanceMeters < 48;
+      html += `<div class="compass-pip ${p.kind}" style="left:${pct.toFixed(1)}%">
+        <span class="compass-pip-dot" style="background:${p.color};"></span>
+        ${showDist ? `<span class="compass-pip-dist">${p.distanceMeters}m</span>` : ''}
+      </div>`;
+    }
+
+    this.compassTrack.innerHTML = html;
+  }
+
+  private syncBodyState(): void {
+    const stateValue =
+      this.modal === 'title'
+        ? 'title'
+        : this.modal === 'pause'
+        ? 'paused'
+        : this.modal === 'ending'
+        ? 'ending'
+        : 'playing';
+    document.body.dataset.state = stateValue;
   }
 
   private syncBodyAccessibilityClasses(): void {
@@ -286,6 +445,10 @@ export class UIManager {
       }
 
       if (this.modal === 'title') {
+        if ((e.key === 'Enter' || e.code === 'Space') && !e.repeat) {
+          e.preventDefault();
+          this.startFromTitle(hasSavedGame());
+        }
         return;
       }
 
@@ -369,6 +532,16 @@ export class UIManager {
         this.toggleModal('codex');
         return;
       }
+      if (upper === 'T' && this.modal === 'none') {
+        e.preventDefault();
+        this.actions.onCycleTimeOfDay();
+        return;
+      }
+      if (upper === 'Z' && this.modal === 'none') {
+        e.preventDefault();
+        this.toggleZenMode();
+        return;
+      }
       if (upper === 'V') {
         e.preventDefault();
         this.toggleMute();
@@ -380,6 +553,7 @@ export class UIManager {
     this.stopSequencePlayback();
     this.confirmResetArmed = false;
     this.modal = kind;
+    this.syncBodyState();
     if (kind === 'map') {
       this.selectedMapRegion = this.stateMgr.getState().currentRegion;
     }
@@ -395,6 +569,7 @@ export class UIManager {
     this.dialogueCtx = null;
     this.confirmResetArmed = false;
     this.modal = 'none';
+    this.syncBodyState();
     this.sound.playUiSound('close');
     this.renderAll();
   }
@@ -476,6 +651,7 @@ export class UIManager {
         const finishFn = this.encounterCtx.onSuccess;
         window.setTimeout(() => {
           this.sound.playUiSound('restore_bloom');
+          this.triggerHarmonyScreenBloom();
           finishFn();
         }, 280);
       }
@@ -761,6 +937,7 @@ export class UIManager {
   }
 
   public renderAll(): void {
+    this.syncBodyState();
     this.renderHudAndStones();
     this.renderCenterPrompts();
     this.renderInteractBanner();
@@ -770,6 +947,7 @@ export class UIManager {
   public renderHudAndStones(): void {
     if (this.modal === 'title') {
       this.hudContainer.innerHTML = '';
+      this.compassBar.style.display = 'none';
       this.stoneDock.style.display = 'none';
       return;
     }
@@ -778,24 +956,19 @@ export class UIManager {
     const reg = REGIONS[state.currentRegion];
     const restPct = this.stateMgr.getRegionRestoration(state.currentRegion);
     const xpInfo = getXpProgressForLevel(state.xp);
-    const todLabel =
-      state.timeOfDay < 0.22 || state.timeOfDay > 0.8
-        ? 'Starlit Night'
-        : state.timeOfDay < 0.36
-        ? 'Golden Dawn'
-        : state.timeOfDay < 0.68
-        ? 'Sunlit Day'
-        : 'Amber Dusk';
+    const todLabel = computeCelestialState(state.timeOfDay).periodLabel;
 
     this.hudContainer.innerHTML = `
       <header class="hud-top">
         <div class="hud-region-card">
           <div class="hud-region-header">
             <span class="hud-region-name">${reg.name}</span>
-            <span class="hud-region-emotion">${reg.emotionLabel} · ${todLabel}</span>
+            <button type="button" class="hud-sky-btn" id="hud-btn-sky" title="Shift Sky Phase (Press T)">
+              ${reg.emotionLabel} · ${todLabel} <span class="kbd-tag">T</span>
+            </button>
           </div>
           <div class="hud-progress-row">
-            <span>Restoration</span>
+            <span>Harmony</span>
             <div class="progress-track"><div class="progress-fill" style="width:${restPct}%"></div></div>
             <span>${restPct}%</span>
           </div>
@@ -811,22 +984,27 @@ export class UIManager {
         <nav class="hud-nav-buttons" aria-label="Game Menus">
           <button type="button" class="hud-nav-btn" id="hud-btn-map">Map <span class="kbd-tag">M</span></button>
           <button type="button" class="hud-nav-btn" id="hud-btn-journal">Journal <span class="kbd-tag">J</span></button>
-          <button type="button" class="hud-nav-btn" id="hud-btn-codex">Codex &amp; Studio <span class="kbd-tag">C</span></button>
+          <button type="button" class="hud-nav-btn" id="hud-btn-codex">Codex <span class="kbd-tag">C</span></button>
           <button type="button" class="hud-nav-btn" id="hud-btn-pulse" title="Harmonic Pulse (Unlocks at Level 2)">
             Pulse <span class="kbd-tag">Q</span>
           </button>
-          <button type="button" class="hud-nav-btn" id="hud-btn-mute">
-            ${state.audio.muted ? 'Muted' : 'Sound On'} <span class="kbd-tag">V</span>
+          <button type="button" class="hud-nav-btn" id="hud-btn-zen" title="Toggle Immersion / Zen View">
+            Zen <span class="kbd-tag">Z</span>
           </button>
-          <button type="button" class="hud-nav-btn" id="hud-btn-pause">Settings <span class="kbd-tag">Esc</span></button>
+          <button type="button" class="hud-nav-btn" id="hud-btn-mute">
+            ${state.audio.muted ? 'Muted' : 'Sound'} <span class="kbd-tag">V</span>
+          </button>
+          <button type="button" class="hud-nav-btn" id="hud-btn-pause">Menu <span class="kbd-tag">Esc</span></button>
         </nav>
       </header>
     `;
 
+    this.hudContainer.querySelector('#hud-btn-sky')?.addEventListener('click', () => this.actions.onCycleTimeOfDay());
     this.hudContainer.querySelector('#hud-btn-map')?.addEventListener('click', () => this.toggleModal('map'));
     this.hudContainer.querySelector('#hud-btn-journal')?.addEventListener('click', () => this.toggleModal('journal'));
     this.hudContainer.querySelector('#hud-btn-codex')?.addEventListener('click', () => this.toggleModal('codex'));
     this.hudContainer.querySelector('#hud-btn-pulse')?.addEventListener('click', () => this.actions.onTriggerPulse());
+    this.hudContainer.querySelector('#hud-btn-zen')?.addEventListener('click', () => this.toggleZenMode());
     this.hudContainer.querySelector('#hud-btn-mute')?.addEventListener('click', () => this.toggleMute());
     this.hudContainer.querySelector('#hud-btn-pause')?.addEventListener('click', () => this.toggleModal('pause'));
 
@@ -1015,56 +1193,73 @@ export class UIManager {
     const saveExists = hasSavedGame();
     const savedPreview = saveExists ? loadGameFromStorage() : null;
 
+    const crestSvg = `
+      <svg class="title-crest" viewBox="0 0 80 80" fill="none" aria-hidden="true">
+        <circle cx="40" cy="40" r="35" stroke="#f2c166" stroke-width="1.3" stroke-opacity="0.65" />
+        <ellipse cx="40" cy="40" rx="34" ry="13" transform="rotate(-28 40 40)" stroke="#69d8d1" stroke-width="1.4" stroke-opacity="0.82" />
+        <ellipse cx="40" cy="40" rx="34" ry="13" transform="rotate(28 40 40)" stroke="#f2c166" stroke-width="1.2" stroke-opacity="0.72" />
+        <polygon points="40,14 54,40 40,66 26,40" fill="rgba(105,216,209,0.22)" stroke="#ffe5a3" stroke-width="1.8" stroke-linejoin="round" />
+        <circle cx="40" cy="40" r="5.5" fill="#fff2cb" />
+        <circle cx="40" cy="5" r="2.2" fill="#f2c166" />
+        <circle cx="71" cy="24" r="2" fill="#69d8d1" />
+        <circle cx="9" cy="56" r="2" fill="#69d8d1" />
+      </svg>
+    `;
+
     const wrap = document.createElement('div');
     wrap.className = 'title-screen';
     wrap.innerHTML = `
-      <main class="title-card">
-        <div class="title-eyebrow">Nonverbal Open-World Musical RPG</div>
-        <h1>Project SCA: Sound Core Adventure</h1>
+      <main class="title-stage">
+        ${crestSvg}
+        <h1 class="title-wordmark">Project SCA</h1>
+        <div class="title-subword">Sound Core Adventure</div>
         <p class="title-tagline">
-          Sound has vanished into the Great Hush. Explore eight continuous lands with Echo,
-          restore emotional melodies on the Seven Resonance Stones, and speak heart-to-heart
-          through music where no words are shared.
+          Walk eight seamless lands with Echo, awaken the Seven Resonance Stones, and answer silence with melody.
         </p>
         <div class="title-actions">
           ${
             saveExists && savedPreview
-              ? `<button type="button" class="btn-primary" id="btn-title-continue">
-                  Continue Journey (Lv.${savedPreview.level} · ${
-                  REGIONS[savedPreview.currentRegion].name
-                })
+              ? `<button type="button" class="btn-primary" id="btn-title-continue" data-start="true">
+                  Continue Journey · Lv.${savedPreview.level} ${REGIONS[savedPreview.currentRegion].name}
                 </button>`
               : ''
           }
-          <button type="button" class="${saveExists ? 'btn-secondary' : 'btn-primary'}" id="btn-title-new">
-            New Journey
+          <button
+            type="button"
+            class="${saveExists ? 'btn-secondary' : 'btn-primary'}"
+            id="btn-title-new"
+            ${saveExists ? '' : 'data-start="true"'}
+          >
+            ${saveExists ? 'New Journey' : 'Begin Journey'}
           </button>
-          <button type="button" class="btn-secondary" id="btn-title-settings">
-            Audio &amp; Accessibility Settings
-          </button>
-          ${
-            saveExists
-              ? `<button type="button" class="btn-danger" id="btn-title-reset">
-                  ${this.confirmResetArmed ? 'Confirm Erase Saved Journey' : 'Reset Saved Data'}
-                </button>`
-              : ''
-          }
+          <div class="title-actions-row">
+            <button type="button" class="btn-secondary" id="btn-title-settings">
+              Settings
+            </button>
+            ${
+              saveExists
+                ? `<button type="button" class="btn-danger" id="btn-title-reset">
+                    ${this.confirmResetArmed ? 'Confirm Erase' : 'Reset Save'}
+                  </button>`
+                : ''
+            }
+          </div>
         </div>
       </main>
+      <footer class="title-footer-hint">
+        <span>
+          <strong>WASD</strong> Move · <strong>Drag</strong> Look · <strong>Space</strong> Jump · <strong>1–7</strong> Resonance Stones · <strong>E</strong> Interact · <strong>T</strong> Shift Sky · <strong>Z</strong> Zen View
+        </span>
+        <span>Press <strong>Enter</strong> to Step Into the Grove</span>
+      </footer>
     `;
 
     wrap.querySelector('#btn-title-continue')?.addEventListener('click', () => {
-      this.sound.unlockAndInit();
-      this.actions.onContinueGame();
-      this.modal = 'none';
-      this.renderAll();
+      this.startFromTitle(true);
     });
 
     wrap.querySelector('#btn-title-new')?.addEventListener('click', () => {
-      this.sound.unlockAndInit();
-      this.actions.onStartNewGame();
-      this.modal = 'none';
-      this.renderAll();
+      this.startFromTitle(false);
     });
 
     wrap.querySelector('#btn-title-settings')?.addEventListener('click', () => {

@@ -1,16 +1,49 @@
 import * as THREE from 'three';
+import { getTerrainSurface, TerrainSurface } from '../core/atmosphere';
 import { getMissingOuterRegionsForCore, REGIONS } from '../core/regions';
 import { GameSaveState } from '../core/types';
-import { getTerrainHeight, WATER_LEVEL, WORLD_HALF_EXTENT } from '../core/worldData';
+import {
+  getRegionAtPosition,
+  getTerrainHeight,
+  WATER_LEVEL,
+  WORLD_HALF_EXTENT,
+} from '../core/worldData';
 import { SimpleCollider } from './WorldScene';
 
-// Pre-allocated vectors to avoid per-frame allocations
+// Pre-allocated scratch vectors to avoid per-frame allocations
 const _forward = new THREE.Vector3();
 const _right = new THREE.Vector3();
 const _moveDir = new THREE.Vector3();
 const _camTarget = new THREE.Vector3();
 const _desiredCamPos = new THREE.Vector3();
 const _echoTarget = new THREE.Vector3();
+const _pulseColor = new THREE.Color();
+
+function createContactShadowTexture(): THREE.CanvasTexture {
+  const size = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+    grad.addColorStop(0, 'rgba(6, 10, 16, 0.56)');
+    grad.addColorStop(0.6, 'rgba(6, 10, 16, 0.24)');
+    grad.addColorStop(1, 'rgba(6, 10, 16, 0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, size, size);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export interface PlayerAudioCallbacks {
+  onBoundaryNotice: (msg: string) => void;
+  onJumpChime: (isDoubleLeap: boolean) => void;
+  onFootstep: (surface: TerrainSurface, isSprinting: boolean) => void;
+  onLand: (surface: TerrainSurface, impactSpeed: number) => void;
+}
 
 export class PlayerController {
   public readonly travelerGroup = new THREE.Group();
@@ -24,10 +57,20 @@ export class PlayerController {
   public isGliding = false;
   private hasUsedAirLeap = false;
 
+  // Kinesthetic movement feel timers
+  private coyoteTimer = 0;
+  private jumpBufferTimer = 0;
+  private strideAccum = 0;
+  private bodyScaleX = 1;
+  private bodyScaleY = 1;
+  private echoTwirlBoost = 0;
+  private staffGlowBoost = 0;
+
   // Orbit camera parameters
   public cameraYaw = Math.PI * 0.75;
-  public cameraPitch = 0.34;
-  public cameraDistance = 8.8;
+  public cameraPitch = 0.32;
+  public cameraDistance = 8.6;
+  private currentFov = 58;
 
   // Input states
   private keysDown = new Set<string>();
@@ -39,135 +82,272 @@ export class PlayerController {
   private lastPointerY = 0;
 
   // Character animated parts
+  private bodyPivot = new THREE.Group();
   private cloakMesh!: THREE.Mesh;
-  private scarfMesh!: THREE.Mesh;
+  private scarfTailA!: THREE.Mesh;
+  private scarfTailB!: THREE.Mesh;
   private glideWings!: THREE.Group;
   private staffGem!: THREE.Mesh;
+  private staffGemMat!: THREE.MeshStandardMaterial;
+  private contactShadow!: THREE.Mesh;
+
+  // Echo companion parts & luminous trail
+  private echoCoreMat!: THREE.MeshStandardMaterial;
   private echoRingA!: THREE.Mesh;
   private echoRingB!: THREE.Mesh;
-  private boundaryNoticeCooldown = 0;
+  private echoLight!: THREE.PointLight;
+  private echoTrailLine!: THREE.Line;
+  private readonly echoTrailCount = 22;
+  private echoTrailPositions!: Float32Array;
+  private echoTrailUpdateAccum = 0;
 
+  private boundaryNoticeCooldown = 0;
   public movementEnabled = true;
+
+  private canHarmonicLeap = false;
+  private canResonanceGlide = false;
 
   constructor(
     scene: THREE.Scene,
     private readonly domElement: HTMLElement,
-    private readonly onBoundaryNotice: (msg: string) => void,
-    private readonly onJumpChime: (isDoubleLeap: boolean) => void
+    private readonly callbacks: PlayerAudioCallbacks
   ) {
     this.buildTravelerMesh();
-    this.buildEchoCompanionMesh();
+    this.buildEchoCompanionMesh(scene);
     scene.add(this.travelerGroup);
     scene.add(this.echoGroup);
 
     this.position.y = getTerrainHeight(this.position.x, this.position.z);
     this.travelerGroup.position.copy(this.position);
-    this.echoGroup.position.set(this.position.x + 1.6, this.position.y + 2.2, this.position.z - 1.2);
+    this.echoGroup.position.set(
+      this.position.x + 1.6,
+      this.position.y + 2.2,
+      this.position.z - 1.2
+    );
+    this.resetEchoTrail();
 
     this.bindInputEvents();
   }
 
   private buildTravelerMesh(): void {
+    this.travelerGroup.add(this.bodyPivot);
+
+    // Soft radial contact shadow grounded to terrain beneath feet
+    const shadowGeo = new THREE.CircleGeometry(0.92, 20);
+    shadowGeo.rotateX(-Math.PI / 2);
+    const shadowMat = new THREE.MeshBasicMaterial({
+      map: createContactShadowTexture(),
+      transparent: true,
+      depthWrite: false,
+      opacity: 0.78,
+    });
+    this.contactShadow = new THREE.Mesh(shadowGeo, shadowMat);
+    this.contactShadow.position.y = 0.03;
+    this.travelerGroup.add(this.contactShadow);
+
     // Expressive woven traveler cloak
     this.cloakMesh = new THREE.Mesh(
-      new THREE.ConeGeometry(0.68, 1.68, 9),
+      new THREE.ConeGeometry(0.7, 1.68, 10),
       new THREE.MeshStandardMaterial({
-        color: '#2d5a7b',
-        roughness: 0.68,
+        color: '#285373',
+        roughness: 0.72,
+        metalness: 0.04,
         flatShading: true,
       })
     );
     this.cloakMesh.position.y = 0.88;
-    this.travelerGroup.add(this.cloakMesh);
+    this.cloakMesh.castShadow = true;
+    this.bodyPivot.add(this.cloakMesh);
 
-    const mantle = new THREE.Mesh(
-      new THREE.ConeGeometry(0.56, 0.65, 9),
+    // Gold embroidered cloak hem ring
+    const hemTrim = new THREE.Mesh(
+      new THREE.TorusGeometry(0.68, 0.045, 6, 18),
       new THREE.MeshStandardMaterial({
         color: '#e8b960',
-        roughness: 0.55,
+        metalness: 0.45,
+        roughness: 0.38,
+      })
+    );
+    hemTrim.rotation.x = Math.PI / 2;
+    hemTrim.position.y = 0.14;
+    this.bodyPivot.add(hemTrim);
+
+    // Warm woven shoulder mantle
+    const mantle = new THREE.Mesh(
+      new THREE.ConeGeometry(0.58, 0.66, 10),
+      new THREE.MeshStandardMaterial({
+        color: '#e8b960',
+        roughness: 0.52,
         flatShading: true,
       })
     );
     mantle.position.y = 1.48;
-    this.travelerGroup.add(mantle);
+    mantle.castShadow = true;
+    this.bodyPivot.add(mantle);
 
     const head = new THREE.Mesh(
-      new THREE.SphereGeometry(0.31, 12, 12),
+      new THREE.SphereGeometry(0.3, 12, 12),
       new THREE.MeshStandardMaterial({ color: '#f2d9c2', roughness: 0.6 })
     );
     head.position.y = 1.92;
-    this.travelerGroup.add(head);
+    this.bodyPivot.add(head);
 
     const hood = new THREE.Mesh(
-      new THREE.ConeGeometry(0.42, 0.48, 8),
-      new THREE.MeshStandardMaterial({ color: '#244963', roughness: 0.65, flatShading: true })
+      new THREE.ConeGeometry(0.43, 0.5, 9),
+      new THREE.MeshStandardMaterial({ color: '#21455e', roughness: 0.68, flatShading: true })
     );
     hood.position.set(0, 2.22, -0.04);
     hood.rotation.x = -0.18;
-    this.travelerGroup.add(hood);
+    hood.castShadow = true;
+    this.bodyPivot.add(hood);
 
-    // Trailing harmonic scarf
-    this.scarfMesh = new THREE.Mesh(
-      new THREE.BoxGeometry(0.24, 0.08, 1.05),
-      new THREE.MeshStandardMaterial({
-        color: '#f2b84b',
-        emissive: '#9c681c',
-        emissiveIntensity: 0.3,
-      })
-    );
-    this.scarfMesh.position.set(0, 1.56, -0.52);
-    this.travelerGroup.add(this.scarfMesh);
+    // Articulated two-segment flowing harmonic scarf anchored at shoulder collar
+    const scarfMat = new THREE.MeshStandardMaterial({
+      color: '#f0b84b',
+      emissive: '#8f5d12',
+      emissiveIntensity: 0.35,
+      roughness: 0.52,
+    });
+    const scarfGeoA = new THREE.BoxGeometry(0.24, 0.06, 0.62);
+    scarfGeoA.translate(0, 0, -0.31);
+    this.scarfTailA = new THREE.Mesh(scarfGeoA, scarfMat);
+    this.scarfTailA.position.set(0, 1.54, -0.24);
+    this.scarfTailA.rotation.x = -0.82;
+    this.bodyPivot.add(this.scarfTailA);
 
-    // Chime-staff on traveler's side
+    const scarfGeoB = new THREE.BoxGeometry(0.19, 0.05, 0.52);
+    scarfGeoB.translate(0, 0, -0.26);
+    this.scarfTailB = new THREE.Mesh(scarfGeoB, scarfMat);
+    this.scarfTailB.position.set(0, 0, -0.58);
+    this.scarfTailB.rotation.x = -0.22;
+    this.scarfTailA.add(this.scarfTailB);
+
+    // Chime-staff with brass ring & audio-reactive crystal gem
     const staff = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.045, 0.055, 2.1, 6),
-      new THREE.MeshStandardMaterial({ color: '#78573c', roughness: 0.8 })
+      new THREE.CylinderGeometry(0.045, 0.055, 2.15, 6),
+      new THREE.MeshStandardMaterial({ color: '#6b4c34', roughness: 0.82 })
     );
     staff.position.set(0.52, 1.15, 0.12);
     staff.rotation.z = -0.1;
-    this.travelerGroup.add(staff);
+    this.bodyPivot.add(staff);
 
-    this.staffGem = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.18, 0),
-      new THREE.MeshBasicMaterial({ color: '#7ee8e2' })
+    const staffCollar = new THREE.Mesh(
+      new THREE.TorusGeometry(0.16, 0.03, 6, 14),
+      new THREE.MeshStandardMaterial({ color: '#f0c265', metalness: 0.75, roughness: 0.25 })
     );
-    this.staffGem.position.set(0.62, 2.25, 0.12);
-    this.travelerGroup.add(this.staffGem);
+    staffCollar.position.set(0.61, 2.22, 0.12);
+    this.bodyPivot.add(staffCollar);
 
-    // Unfurling Resonance Glide Light-Wings (visible when gliding!)
+    this.staffGemMat = new THREE.MeshStandardMaterial({
+      color: '#7ee8e2',
+      emissive: '#5ce0d8',
+      emissiveIntensity: 0.9,
+      roughness: 0.15,
+      metalness: 0.2,
+    });
+    this.staffGem = new THREE.Mesh(new THREE.OctahedronGeometry(0.18, 0), this.staffGemMat);
+    this.staffGem.position.set(0.62, 2.25, 0.12);
+    this.bodyPivot.add(this.staffGem);
+
+    // Unfurling Resonance Glide Light-Wings
     this.glideWings = new THREE.Group();
     const wingMat = new THREE.MeshBasicMaterial({
       color: '#8cf7eb',
       transparent: true,
-      opacity: 0.62,
+      opacity: 0.68,
       side: THREE.DoubleSide,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
     });
-    const leftWing = new THREE.Mesh(new THREE.PlaneGeometry(1.65, 0.72), wingMat);
-    leftWing.position.set(-0.95, 1.48, -0.1);
+    const leftWing = new THREE.Mesh(new THREE.PlaneGeometry(1.75, 0.76), wingMat);
+    leftWing.position.set(-0.98, 1.48, -0.1);
     leftWing.rotation.set(0.25, 0.18, 0.18);
-    const rightWing = new THREE.Mesh(new THREE.PlaneGeometry(1.65, 0.72), wingMat);
-    rightWing.position.set(0.95, 1.48, -0.1);
+    const rightWing = new THREE.Mesh(new THREE.PlaneGeometry(1.75, 0.76), wingMat);
+    rightWing.position.set(0.98, 1.48, -0.1);
     rightWing.rotation.set(0.25, -0.18, -0.18);
     this.glideWings.add(leftWing, rightWing);
     this.glideWings.visible = false;
-    this.travelerGroup.add(this.glideWings);
+    this.bodyPivot.add(this.glideWings);
   }
 
-  private buildEchoCompanionMesh(): void {
-    const core = new THREE.Mesh(
-      new THREE.OctahedronGeometry(0.32, 0),
-      new THREE.MeshBasicMaterial({ color: '#fff3c4' })
-    );
+  private buildEchoCompanionMesh(scene: THREE.Scene): void {
+    this.echoCoreMat = new THREE.MeshStandardMaterial({
+      color: '#fff5cc',
+      emissive: '#ffe082',
+      emissiveIntensity: 1.3,
+      roughness: 0.15,
+    });
+    const core = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), this.echoCoreMat);
     this.echoGroup.add(core);
 
-    const ringMatA = new THREE.MeshBasicMaterial({ color: '#7ee8e2' });
-    const ringMatB = new THREE.MeshBasicMaterial({ color: '#ffd166' });
+    const ringMatA = new THREE.MeshStandardMaterial({
+      color: '#7ee8e2',
+      emissive: '#64ded7',
+      emissiveIntensity: 0.9,
+      metalness: 0.6,
+      roughness: 0.2,
+    });
+    const ringMatB = new THREE.MeshStandardMaterial({
+      color: '#ffd166',
+      emissive: '#f5b841',
+      emissiveIntensity: 0.85,
+      metalness: 0.6,
+      roughness: 0.2,
+    });
 
-    this.echoRingA = new THREE.Mesh(new THREE.TorusGeometry(0.52, 0.04, 6, 20), ringMatA);
-    this.echoRingB = new THREE.Mesh(new THREE.TorusGeometry(0.68, 0.035, 6, 20), ringMatB);
+    this.echoRingA = new THREE.Mesh(new THREE.TorusGeometry(0.52, 0.04, 6, 22), ringMatA);
+    this.echoRingB = new THREE.Mesh(new THREE.TorusGeometry(0.68, 0.035, 6, 22), ringMatB);
     this.echoRingB.rotation.x = Math.PI / 2;
 
-    this.echoGroup.add(this.echoRingA, this.echoRingB);
+    // Warm lantern point light carried by Echo (illuminates Traveler & paths at twilight/night!)
+    this.echoLight = new THREE.PointLight('#ffe8b3', 2.4, 16, 1.8);
+    this.echoGroup.add(this.echoRingA, this.echoRingB, this.echoLight);
+
+    // Subtle tapered luminous sparkle trail behind Echo (no harsh 1px polyline artifacts)
+    this.echoTrailPositions = new Float32Array(this.echoTrailCount * 3);
+    const trailGeo = new THREE.BufferGeometry();
+    trailGeo.setAttribute('position', new THREE.BufferAttribute(this.echoTrailPositions, 3));
+    const trailMat = new THREE.LineBasicMaterial({
+      color: '#8cf0e8',
+      transparent: true,
+      opacity: 0.0,
+      depthWrite: false,
+    });
+    this.echoTrailLine = new THREE.Line(trailGeo, trailMat);
+    this.echoTrailLine.visible = false;
+    scene.add(this.echoTrailLine);
+  }
+
+  private resetEchoTrail(): void {
+    const p = this.echoGroup.position;
+    for (let i = 0; i < this.echoTrailCount; i++) {
+      this.echoTrailPositions[i * 3] = p.x;
+      this.echoTrailPositions[i * 3 + 1] = p.y;
+      this.echoTrailPositions[i * 3 + 2] = p.z;
+    }
+    const attr = this.echoTrailLine.geometry.attributes.position as THREE.BufferAttribute;
+    attr.needsUpdate = true;
+  }
+
+  /**
+   * Pulses the Traveler's staff crystal, Echo's lantern glow, and Echo's spin in the played stone's color.
+   */
+  public pulseResonance(colorHex: string): void {
+    _pulseColor.set(colorHex);
+    this.staffGemMat.color.copy(_pulseColor);
+    this.staffGemMat.emissive.copy(_pulseColor);
+    this.echoCoreMat.emissive.copy(_pulseColor);
+    this.echoLight.color.copy(_pulseColor).lerp(new THREE.Color('#fff1cc'), 0.45);
+    this.staffGlowBoost = 1.6;
+    this.echoTwirlBoost = 1.25;
+  }
+
+  public clearHeldInputs(): void {
+    this.keysDown.clear();
+    this.isPointerDragging = false;
+    this.touchMoveVector.x = 0;
+    this.touchMoveVector.y = 0;
+    this.touchJumpHeld = false;
   }
 
   private bindInputEvents(): void {
@@ -178,7 +358,7 @@ export class PlayerController {
 
       if (!this.movementEnabled) return;
       if (code === 'Space' && !wasDown) {
-        this.triggerJump();
+        this.jumpBufferTimer = 0.13;
       }
     });
 
@@ -187,8 +367,13 @@ export class PlayerController {
     });
 
     window.addEventListener('blur', () => {
-      this.keysDown.clear();
-      this.isPointerDragging = false;
+      this.clearHeldInputs();
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        this.clearHeldInputs();
+      }
     });
 
     this.domElement.addEventListener('pointerdown', (e) => {
@@ -248,23 +433,25 @@ export class PlayerController {
     const justPressed = held && !this.touchJumpHeld;
     this.touchJumpHeld = held;
     if (justPressed && this.movementEnabled) {
-      this.triggerJump();
+      this.jumpBufferTimer = 0.13;
     }
   }
 
-  private canHarmonicLeap = false;
-  private canResonanceGlide = false;
-
   public triggerJump(): void {
-    if (this.isGrounded) {
-      this.velocity.y = 9.4;
+    if (this.isGrounded || this.coyoteTimer > 0) {
+      this.velocity.y = 9.5;
       this.isGrounded = false;
+      this.coyoteTimer = 0;
       this.hasUsedAirLeap = false;
-      this.onJumpChime(false);
+      this.bodyScaleX = 0.86;
+      this.bodyScaleY = 1.18;
+      this.callbacks.onJumpChime(false);
     } else if (this.canHarmonicLeap && !this.hasUsedAirLeap) {
-      this.velocity.y = 9.8;
+      this.velocity.y = 9.9;
       this.hasUsedAirLeap = true;
-      this.onJumpChime(true);
+      this.bodyScaleX = 0.84;
+      this.bodyScaleY = 1.22;
+      this.callbacks.onJumpChime(true);
     }
   }
 
@@ -273,8 +460,32 @@ export class PlayerController {
     this.position.set(x, y, z);
     this.velocity.set(0, 0, 0);
     this.isGrounded = true;
+    this.coyoteTimer = 0.11;
+    this.jumpBufferTimer = 0;
     this.travelerGroup.position.copy(this.position);
     this.echoGroup.position.set(x + 1.5, y + 2.2, z + 1.2);
+    this.resetEchoTrail();
+  }
+
+  /**
+   * Immediately snaps the third-person camera behind the Traveler at eye level
+   * (used when transitioning from the aerial Title Screen tour or after Waystone travel).
+   */
+  public snapCamera(camera: THREE.PerspectiveCamera): void {
+    _camTarget.set(this.position.x, this.position.y + 1.9, this.position.z);
+    const horizDist = Math.cos(this.cameraPitch) * this.cameraDistance;
+    const vertDist = Math.sin(this.cameraPitch) * this.cameraDistance;
+    _desiredCamPos.set(
+      _camTarget.x + Math.sin(this.cameraYaw) * horizDist,
+      _camTarget.y + vertDist,
+      _camTarget.z + Math.cos(this.cameraYaw) * horizDist
+    );
+    const camTerrainFloor = getTerrainHeight(_desiredCamPos.x, _desiredCamPos.z) + 0.9;
+    if (_desiredCamPos.y < camTerrainFloor) {
+      _desiredCamPos.y = camTerrainFloor;
+    }
+    camera.position.copy(_desiredCamPos);
+    camera.lookAt(_camTarget);
   }
 
   public update(
@@ -284,10 +495,13 @@ export class PlayerController {
     colliders: readonly SimpleCollider[],
     state: GameSaveState,
     activeUpdraftLift: number,
-    echoPoiHint?: { x: number; z: number } | null
-  ): { movedDistance: number; rotatedCamera: boolean } {
+    echoPoiHint?: { x: number; z: number } | null,
+    updateCamera: boolean = true
+  ): { movedDistance: number; rotatedCamera: boolean; horizSpeed: number } {
     const clampedDt = Math.min(0.05, dt);
     this.boundaryNoticeCooldown = Math.max(0, this.boundaryNoticeCooldown - clampedDt);
+    this.staffGlowBoost = Math.max(0, this.staffGlowBoost - clampedDt * 2.1);
+    this.echoTwirlBoost = Math.max(0, this.echoTwirlBoost - clampedDt * 1.4);
 
     this.canResonanceGlide = state.unlockedAbilities.includes('resonance_glide');
     this.canHarmonicLeap = state.unlockedAbilities.includes('harmonic_leap');
@@ -335,22 +549,47 @@ export class PlayerController {
       .addScaledVector(_right, inputX)
       .addScaledVector(_forward, -inputZ);
 
-    const speed = this.isSprinting ? 14.8 : this.isGliding ? 12.6 : 9.4;
-    let movedDistance = 0;
+    const maxSpeed = this.isSprinting ? 14.8 : this.isGliding ? 12.8 : 9.6;
+    let targetVx = 0;
+    let targetVz = 0;
 
     if (_moveDir.lengthSq() > 0.001) {
       _moveDir.normalize();
-      const stepX = _moveDir.x * speed * clampedDt;
-      const stepZ = _moveDir.z * speed * clampedDt;
-      this.position.x += stepX;
-      this.position.z += stepZ;
-      movedDistance = Math.hypot(stepX, stepZ);
+      targetVx = _moveDir.x * maxSpeed;
+      targetVz = _moveDir.z * maxSpeed;
 
       const targetYaw = Math.atan2(_moveDir.x, _moveDir.z);
       let diff = targetYaw - this.yaw;
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
-      this.yaw += diff * Math.min(1, clampedDt * 12);
+      this.yaw += diff * (1 - Math.exp(-13 * clampedDt));
+    }
+
+    // Smooth exponential horizontal inertia
+    const accelLambda = this.isGrounded ? 13 : 5.5;
+    this.velocity.x = THREE.MathUtils.damp(this.velocity.x, targetVx, accelLambda, clampedDt);
+    this.velocity.z = THREE.MathUtils.damp(this.velocity.z, targetVz, accelLambda, clampedDt);
+
+    const stepX = this.velocity.x * clampedDt;
+    const stepZ = this.velocity.z * clampedDt;
+    this.position.x += stepX;
+    this.position.z += stepZ;
+    const movedDistance = Math.hypot(stepX, stepZ);
+    const horizSpeed = Math.hypot(this.velocity.x, this.velocity.z);
+
+    // Coyote time & jump buffer execution
+    if (this.isGrounded) {
+      this.coyoteTimer = 0.11;
+    } else {
+      this.coyoteTimer = Math.max(0, this.coyoteTimer - clampedDt);
+    }
+
+    if (this.jumpBufferTimer > 0) {
+      this.jumpBufferTimer = Math.max(0, this.jumpBufferTimer - clampedDt);
+      if (this.isGrounded || this.coyoteTimer > 0 || (this.canHarmonicLeap && !this.hasUsedAirLeap)) {
+        this.jumpBufferTimer = 0;
+        this.triggerJump();
+      }
     }
 
     // Vertical physics: Jump, Resonance Glide, Thermal Updrafts
@@ -359,7 +598,11 @@ export class PlayerController {
 
     if (activeUpdraftLift > 0 && (!this.isGrounded || holdingJump)) {
       this.isGrounded = false;
-      this.velocity.y = THREE.MathUtils.lerp(this.velocity.y, activeUpdraftLift, clampedDt * 4.5);
+      this.velocity.y = THREE.MathUtils.lerp(
+        this.velocity.y,
+        activeUpdraftLift,
+        clampedDt * 4.5
+      );
     }
 
     this.isGliding =
@@ -376,26 +619,80 @@ export class PlayerController {
     // Obstacle collider sliding & world boundaries
     this.resolveCollisionsAndGates(colliders, state);
 
-    const groundY = Math.max(WATER_LEVEL - 0.25, getTerrainHeight(this.position.x, this.position.z));
+    const groundY = Math.max(
+      WATER_LEVEL - 0.22,
+      getTerrainHeight(this.position.x, this.position.z)
+    );
+    const wasGrounded = this.isGrounded;
+    const fallSpeed = -this.velocity.y;
+
     if (this.position.y <= groundY) {
       this.position.y = groundY;
       this.velocity.y = 0;
       this.isGrounded = true;
       this.isGliding = false;
       this.hasUsedAirLeap = false;
+
+      if (!wasGrounded && fallSpeed > 3.2) {
+        this.bodyScaleX = 1.16;
+        this.bodyScaleY = 0.84;
+        const reg = getRegionAtPosition(this.position.x, this.position.z);
+        const surface = getTerrainSurface(this.position.x, this.position.z, this.position.y, reg);
+        this.callbacks.onLand(surface, fallSpeed);
+      }
+    } else if (this.position.y > groundY + 0.35) {
+      this.isGrounded = false;
     }
 
-    // Update Traveler visual pose
+    // Distance-synced terrain footsteps
+    if (this.isGrounded && movedDistance > 0.001 && horizSpeed > 1.2) {
+      this.strideAccum += movedDistance;
+      const stepStride = this.isSprinting ? 3.2 : 2.55;
+      if (this.strideAccum >= stepStride) {
+        this.strideAccum -= stepStride;
+        const reg = getRegionAtPosition(this.position.x, this.position.z);
+        const surface = getTerrainSurface(this.position.x, this.position.z, this.position.y, reg);
+        this.callbacks.onFootstep(surface, this.isSprinting);
+      }
+    } else {
+      this.strideAccum = Math.min(this.strideAccum, 1.2);
+    }
+
+    // Update Traveler visual pose, squash/stretch, scarf flutter, and contact shadow
+    this.bodyScaleX = THREE.MathUtils.damp(this.bodyScaleX, 1, 11, clampedDt);
+    this.bodyScaleY = THREE.MathUtils.damp(this.bodyScaleY, 1, 11, clampedDt);
+    this.bodyPivot.scale.set(this.bodyScaleX, this.bodyScaleY, this.bodyScaleX);
+
     this.travelerGroup.position.copy(this.position);
     this.travelerGroup.rotation.y = this.yaw;
     this.glideWings.visible = this.isGliding;
 
-    const bob =
-      !state.accessibility.reduceMotion && this.isGrounded && inputLen > 0.15
-        ? Math.abs(Math.sin(elapsed * (this.isSprinting ? 13 : 9))) * 0.11
+    const altitude = Math.max(0, this.position.y - groundY);
+    this.contactShadow.position.y = -altitude + 0.03;
+    const shadowScale = Math.max(0.32, 1 - altitude * 0.08);
+    this.contactShadow.scale.setScalar(shadowScale);
+    (this.contactShadow.material as THREE.MeshBasicMaterial).opacity =
+      0.78 * Math.max(0.2, 1 - altitude * 0.12);
+
+    const gaitBob =
+      !state.accessibility.reduceMotion && this.isGrounded && horizSpeed > 0.8
+        ? Math.abs(Math.sin(this.strideAccum * (Math.PI / 2.55))) * 0.11
         : 0;
-    this.cloakMesh.position.y = 0.88 + bob;
-    this.scarfMesh.rotation.x = this.isSprinting ? 0.45 : inputLen > 0.1 ? 0.22 : 0.04;
+    this.cloakMesh.position.y = 0.88 + gaitBob;
+
+    // Expressive flowing two-segment scarf wave draping cleanly down the Traveler's back
+    const speedRatio = Math.min(1, horizSpeed / 14);
+    const wave = state.accessibility.reduceMotion
+      ? 0
+      : Math.sin(elapsed * (6.5 + speedRatio * 6)) * (0.06 + speedRatio * 0.14);
+    this.scarfTailA.rotation.x = -0.84 + speedRatio * 0.54 + wave;
+    this.scarfTailB.rotation.x = -0.22 + speedRatio * 0.24 + wave * 1.35;
+
+    // Staff crystal pulse decay
+    this.staffGem.rotation.y += clampedDt * (1.8 + this.staffGlowBoost * 4);
+    this.staffGemMat.emissiveIntensity = 0.8 + this.staffGlowBoost * 1.3;
+    const gemScale = 1 + this.staffGlowBoost * 0.24;
+    this.staffGem.scale.setScalar(gemScale);
 
     // Update Echo Companion smoothly orbiting (or leaning toward POI hint)
     const orbitAngle = elapsed * (state.accessibility.reduceMotion ? 0.25 : 1.15);
@@ -411,33 +708,73 @@ export class PlayerController {
 
     _echoTarget.set(
       this.position.x + offsetX,
-      this.position.y + 2.35 + (state.accessibility.reduceMotion ? 0 : Math.sin(elapsed * 2.4) * 0.22),
+      this.position.y +
+        2.35 +
+        (state.accessibility.reduceMotion ? 0 : Math.sin(elapsed * 2.4) * 0.24),
       this.position.z + offsetZ
     );
-    this.echoGroup.position.lerp(_echoTarget, Math.min(1, clampedDt * 5.5));
-    this.echoRingA.rotation.y += clampedDt * 2.1;
-    this.echoRingB.rotation.z += clampedDt * 1.7;
+    const echoAlpha = 1 - Math.exp(-5.8 * clampedDt);
+    this.echoGroup.position.lerp(_echoTarget, echoAlpha);
+    this.echoRingA.rotation.y += clampedDt * (2.2 + this.echoTwirlBoost * 7.0);
+    this.echoRingB.rotation.z += clampedDt * (1.7 + this.echoTwirlBoost * 6.0);
+    this.echoCoreMat.emissiveIntensity = 1.2 + this.echoTwirlBoost * 1.2;
+    this.echoLight.intensity = 2.2 + this.echoTwirlBoost * 1.6;
 
-    // Update Third-Person Camera with terrain clearance
-    _camTarget.set(this.position.x, this.position.y + 1.85, this.position.z);
-    const horizDist = Math.cos(this.cameraPitch) * this.cameraDistance;
-    const vertDist = Math.sin(this.cameraPitch) * this.cameraDistance;
-
-    _desiredCamPos.set(
-      _camTarget.x + Math.sin(this.cameraYaw) * horizDist,
-      _camTarget.y + vertDist,
-      _camTarget.z + Math.cos(this.cameraYaw) * horizDist
-    );
-
-    const camTerrainFloor = getTerrainHeight(_desiredCamPos.x, _desiredCamPos.z) + 0.85;
-    if (_desiredCamPos.y < camTerrainFloor) {
-      _desiredCamPos.y = camTerrainFloor;
+    // Update Echo luminous ribbon trail at ~35Hz
+    this.echoTrailUpdateAccum += clampedDt;
+    if (this.echoTrailUpdateAccum >= 0.028) {
+      this.echoTrailUpdateAccum = 0;
+      for (let i = this.echoTrailCount - 1; i > 0; i--) {
+        this.echoTrailPositions[i * 3] = this.echoTrailPositions[(i - 1) * 3];
+        this.echoTrailPositions[i * 3 + 1] = this.echoTrailPositions[(i - 1) * 3 + 1];
+        this.echoTrailPositions[i * 3 + 2] = this.echoTrailPositions[(i - 1) * 3 + 2];
+      }
+      this.echoTrailPositions[0] = this.echoGroup.position.x;
+      this.echoTrailPositions[1] = this.echoGroup.position.y;
+      this.echoTrailPositions[2] = this.echoGroup.position.z;
+      const attr = this.echoTrailLine.geometry.attributes.position as THREE.BufferAttribute;
+      attr.needsUpdate = true;
     }
 
-    camera.position.lerp(_desiredCamPos, state.accessibility.reduceMotion ? 1 : Math.min(1, clampedDt * 14));
-    camera.lookAt(_camTarget);
+    // Update Third-Person Camera with exponential damping, dynamic FOV, and terrain clearance
+    if (updateCamera) {
+      _camTarget.set(this.position.x, this.position.y + 1.9, this.position.z);
+      const horizDist = Math.cos(this.cameraPitch) * this.cameraDistance;
+      const vertDist = Math.sin(this.cameraPitch) * this.cameraDistance;
 
-    return { movedDistance, rotatedCamera: rotatedCam };
+      _desiredCamPos.set(
+        _camTarget.x + Math.sin(this.cameraYaw) * horizDist,
+        _camTarget.y + vertDist,
+        _camTarget.z + Math.cos(this.cameraYaw) * horizDist
+      );
+
+      const camTerrainFloor = getTerrainHeight(_desiredCamPos.x, _desiredCamPos.z) + 0.9;
+      if (_desiredCamPos.y < camTerrainFloor) {
+        _desiredCamPos.y = camTerrainFloor;
+      }
+
+      const camLambda = state.accessibility.reduceMotion ? 40 : 8.5;
+      const camAlpha = 1 - Math.exp(-camLambda * clampedDt);
+      camera.position.lerp(_desiredCamPos, camAlpha);
+      camera.lookAt(_camTarget);
+
+      // Subtle dynamic FOV kick when sprinting or resonance gliding
+      const targetFov = state.accessibility.reduceMotion
+        ? 58
+        : this.isGliding
+        ? 64
+        : this.isSprinting
+        ? 62.5
+        : 58;
+      const nextFov = THREE.MathUtils.damp(this.currentFov, targetFov, 5.5, clampedDt);
+      if (Math.abs(nextFov - this.currentFov) > 0.02) {
+        this.currentFov = nextFov;
+        camera.fov = this.currentFov;
+        camera.updateProjectionMatrix();
+      }
+    }
+
+    return { movedDistance, rotatedCamera: rotatedCam, horizSpeed };
   }
 
   private resolveCollisionsAndGates(
@@ -467,7 +804,7 @@ export class PlayerController {
       }
     }
 
-    // 1. Sound Core Inner Sanctuary Gate (requires all 5 outer lands restored!)
+    // 1. Sound Core Inner Sanctuary Gate
     const missingForCore = getMissingOuterRegionsForCore({
       learnedMelodies: state.learnedMelodies,
       restoredConduits: state.restoredConduits,
@@ -490,7 +827,7 @@ export class PlayerController {
       }
     }
 
-    // 2. Post-Core Horizon Gates: Amber Dunes & Astral Observatory require Sound Core completion
+    // 2. Post-Core Horizon Gates
     if (!state.soundCoreCompleted) {
       const dunes = REGIONS.amber_dunes.center;
       const dDx = this.position.x - dunes.x;
@@ -521,7 +858,7 @@ export class PlayerController {
   private emitBoundaryOnce(message: string): void {
     if (this.boundaryNoticeCooldown <= 0) {
       this.boundaryNoticeCooldown = 3.5;
-      this.onBoundaryNotice(message);
+      this.callbacks.onBoundaryNotice(message);
     }
   }
 }

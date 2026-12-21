@@ -377,6 +377,20 @@ export class WorldEntities {
       sprite.position.set(0, 3.1, 0);
       group.add(sprite);
 
+      // Soft contact shadow disc so every NPC feels physically grounded
+      const shadowDisc = new THREE.Mesh(
+        new THREE.CircleGeometry(0.95, 16),
+        new THREE.MeshBasicMaterial({
+          color: '#081018',
+          transparent: true,
+          opacity: 0.34,
+          depthWrite: false,
+        })
+      );
+      shadowDisc.rotation.x = -Math.PI / 2;
+      shadowDisc.position.y = 0.03;
+      group.add(shadowDisc);
+
       this.npcGroups.set(npc.id, {
         group,
         sprite,
@@ -505,7 +519,7 @@ export class WorldEntities {
         new THREE.MeshStandardMaterial({
           color: '#ffe596',
           emissive: '#f5b942',
-          emissiveIntensity: 0.65,
+          emissiveIntensity: 0.85,
           roughness: 0.15,
         })
       );
@@ -532,7 +546,7 @@ export class WorldEntities {
 
       const stand = new THREE.Mesh(
         new THREE.CylinderGeometry(0.45, 0.65, 1.3, 8),
-        new THREE.MeshStandardMaterial({ color: '#aebcc9', metalness: 0.4, roughness: 0.4 })
+        new THREE.MeshStandardMaterial({ color: '#aebcc9', metalness: 0.55, roughness: 0.35 })
       );
       stand.position.y = 0.65;
       group.add(stand);
@@ -566,7 +580,9 @@ export class WorldEntities {
           new THREE.MeshBasicMaterial({
             color: '#ffb65c',
             transparent: true,
-            opacity: 0.52 - r * 0.1,
+            opacity: 0.56 - r * 0.1,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
           })
         );
         ring.rotation.x = Math.PI / 2;
@@ -580,23 +596,48 @@ export class WorldEntities {
   }
 
   public spawnWorldRipple(pos: THREE.Vector3, colorHex: string, maxRadius: number = 9): void {
+    // Primary slender luminous acoustic wave ring
     const mesh = new THREE.Mesh(
-      new THREE.RingGeometry(0.45, 0.75, 28),
+      new THREE.RingGeometry(0.86, 0.98, 36),
       new THREE.MeshBasicMaterial({
         color: colorHex,
         side: THREE.DoubleSide,
         transparent: true,
-        opacity: 0.85,
+        opacity: 0.65,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
       })
     );
     mesh.rotation.x = -Math.PI / 2;
-    mesh.position.set(pos.x, pos.y + 0.22, pos.z);
+    mesh.position.set(pos.x, pos.y + 0.16, pos.z);
     this.root.add(mesh);
     this.activeWaves.push({
       mesh,
       age: 0,
-      duration: 1.05,
+      duration: 1.15,
       maxRadius,
+    });
+
+    // Secondary delicate harmonic echo ring trailing slightly slower
+    const echoRing = new THREE.Mesh(
+      new THREE.RingGeometry(0.76, 0.84, 32),
+      new THREE.MeshBasicMaterial({
+        color: '#fff2cc',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.36,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      })
+    );
+    echoRing.rotation.x = -Math.PI / 2;
+    echoRing.position.set(pos.x, pos.y + 0.24, pos.z);
+    this.root.add(echoRing);
+    this.activeWaves.push({
+      mesh: echoRing,
+      age: 0,
+      duration: 1.4,
+      maxRadius: maxRadius * 0.72,
     });
   }
 

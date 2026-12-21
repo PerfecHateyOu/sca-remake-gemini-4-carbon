@@ -1,3 +1,4 @@
+import { TerrainSurface } from '../core/atmosphere';
 import { getStoneFrequencyHz } from '../core/modes';
 import { REGIONS } from '../core/regions';
 import { getStoneDef } from '../core/stones';
@@ -47,6 +48,7 @@ export class SoundEngine {
 
   private weatherGain: GainNode | null = null;
   private weatherFilter: BiquadFilterNode | null = null;
+  private glideWindGain: GainNode | null = null;
   private silenceHumGain: GainNode | null = null;
 
   private settings: AudioSettings = {
@@ -235,6 +237,21 @@ export class SoundEngine {
     silenceOsc.connect(this.silenceHumGain);
     this.silenceHumGain.connect(this.sfxBus);
     silenceOsc.start();
+
+    // 4. Airy wind rush layer that swells when gliding or riding thermal updrafts
+    const glideSrc = ctx.createBufferSource();
+    glideSrc.buffer = this.noiseBuffer;
+    glideSrc.loop = true;
+    const glideFilter = ctx.createBiquadFilter();
+    glideFilter.type = 'bandpass';
+    glideFilter.frequency.setValueAtTime(1100, now);
+    glideFilter.Q.value = 1.4;
+    this.glideWindGain = ctx.createGain();
+    this.glideWindGain.gain.setValueAtTime(0, now);
+    glideSrc.connect(glideFilter);
+    glideFilter.connect(this.glideWindGain);
+    this.glideWindGain.connect(this.sfxBus);
+    glideSrc.start();
   }
 
   public setSettings(next: AudioSettings): void {
@@ -786,8 +803,140 @@ export class SoundEngine {
   }
 
   /**
+   * Subtle, organic terrain-aware procedural footsteps with ±10% pitch variation.
+   */
+  public playFootstep(surface: TerrainSurface, isSprinting: boolean): void {
+    if (!this.isSoundAudible() || !this.ctx || !this.sfxBus || !this.noiseBuffer) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const jitter = 0.9 + Math.random() * 0.2;
+    const volScale = isSprinting ? 1.25 : 0.85;
+
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuffer;
+    const filter = ctx.createBiquadFilter();
+    const env = ctx.createGain();
+
+    if (surface === 'water') {
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(1650 * jitter, now);
+      filter.frequency.exponentialRampToValueAtTime(920 * jitter, now + 0.11);
+      filter.Q.value = 2.4;
+      env.gain.setValueAtTime(0.0001, now);
+      env.gain.linearRampToValueAtTime(0.075 * volScale, now + 0.012);
+      env.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
+      src.connect(filter);
+      filter.connect(env);
+      env.connect(this.sfxBus);
+      src.start(now, Math.random() * 1.5, 0.14);
+      return;
+    }
+
+    if (surface === 'sand') {
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(1950 * jitter, now);
+      filter.Q.value = 1.2;
+      env.gain.setValueAtTime(0.0001, now);
+      env.gain.linearRampToValueAtTime(0.055 * volScale, now + 0.018);
+      env.gain.exponentialRampToValueAtTime(0.0001, now + 0.095);
+      src.connect(filter);
+      filter.connect(env);
+      env.connect(this.sfxBus);
+      src.start(now, Math.random() * 1.5, 0.11);
+      return;
+    }
+
+    if (surface === 'stone' || surface === 'crystal') {
+      const tap = ctx.createOscillator();
+      tap.type = 'triangle';
+      tap.frequency.setValueAtTime((surface === 'crystal' ? 320 : 210) * jitter, now);
+      tap.frequency.exponentialRampToValueAtTime(92 * jitter, now + 0.045);
+      const tEnv = ctx.createGain();
+      tEnv.gain.setValueAtTime(0.055 * volScale, now);
+      tEnv.gain.exponentialRampToValueAtTime(0.0001, now + 0.05);
+      tap.connect(tEnv);
+      tEnv.connect(this.sfxBus);
+      tap.start(now);
+      tap.stop(now + 0.055);
+
+      if (surface === 'crystal') {
+        const ping = ctx.createOscillator();
+        ping.type = 'sine';
+        ping.frequency.setValueAtTime(2100 * jitter, now);
+        const pEnv = ctx.createGain();
+        pEnv.gain.setValueAtTime(0.018 * volScale, now);
+        pEnv.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
+        ping.connect(pEnv);
+        pEnv.connect(this.sfxBus);
+        ping.start(now);
+        ping.stop(now + 0.13);
+      }
+      return;
+    }
+
+    // Soft meadow grass brush
+    filter.type = 'bandpass';
+    filter.frequency.setValueAtTime(1150 * jitter, now);
+    filter.Q.value = 1.3;
+    env.gain.setValueAtTime(0.0001, now);
+    env.gain.linearRampToValueAtTime(0.048 * volScale, now + 0.012);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + 0.075);
+    src.connect(filter);
+    filter.connect(env);
+    env.connect(this.sfxBus);
+    src.start(now, Math.random() * 1.5, 0.09);
+  }
+
+  public playLanding(surface: TerrainSurface, impactSpeed: number): void {
+    if (!this.isSoundAudible() || !this.ctx || !this.sfxBus) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const strength = Math.min(1.4, Math.max(0.4, impactSpeed / 12));
+
+    const thud = ctx.createOscillator();
+    thud.type = 'sine';
+    thud.frequency.setValueAtTime(surface === 'crystal' ? 170 : 125, now);
+    thud.frequency.exponentialRampToValueAtTime(48, now + 0.11);
+    const env = ctx.createGain();
+    env.gain.setValueAtTime(0.095 * strength, now);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + 0.13);
+    thud.connect(env);
+    env.connect(this.sfxBus);
+    thud.start(now);
+    thud.stop(now + 0.14);
+
+    this.playFootstep(surface, true);
+  }
+
+  /**
+   * Gossamer two-note modal arrival swell played when seamlessly entering a new land.
+   */
+  public playRegionWelcomeChord(modeId: MusicalModeId): void {
+    if (!this.isSoundAudible() || !this.ctx || !this.musicBus) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const tones: StoneId[] = [1, 5, 3];
+    tones.forEach((deg, idx) => {
+      const freq = getStoneFrequencyHz(deg, modeId) * (idx === 1 ? 1 : 0.5);
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + idx * 0.14);
+
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0.0001, now + idx * 0.14);
+      env.gain.linearRampToValueAtTime(0.06, now + idx * 0.14 + 0.35);
+      env.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.14 + 2.2);
+
+      osc.connect(env);
+      env.connect(this.musicBus!);
+      osc.start(now + idx * 0.14);
+      osc.stop(now + idx * 0.14 + 2.3);
+    });
+  }
+
+  /**
    * Called each frame by the main game loop to evolve the live regional modal ambient bed,
-   * restoration layers, weather sculpture, and silence-pocket acoustic ducking.
+   * restoration layers, weather sculpture, glide wind wash, and silence-pocket acoustic ducking.
    */
   public updateWorldAudio(
     dt: number,
@@ -796,6 +945,8 @@ export class SoundEngine {
       restorationPercent: number;
       nearSilence01: number;
       weather: WeatherType;
+      isGliding?: boolean;
+      inUpdraft?: boolean;
     }
   ): void {
     if (!this.ctx || !this.droneFilter || !this.droneGain || !this.droneOscRoot || !this.droneOscFifth || !this.droneOscOctave) {
@@ -860,6 +1011,11 @@ export class SoundEngine {
       this.weatherGain.gain.setTargetAtTime(wGain * hushDuck, now, 0.4);
     }
 
+    if (this.glideWindGain) {
+      const targetGlide = params.isGliding || params.inUpdraft ? 0.085 : 0;
+      this.glideWindGain.gain.setTargetAtTime(targetGlide, now, 0.22);
+    }
+
     // Generative modal notes layer: sparse when unrestored, rich & blossoming as region restores!
     if (!this.isSoundAudible() || params.nearSilence01 > 0.65) return;
 
@@ -895,13 +1051,22 @@ export class SoundEngine {
     const env = ctx.createGain();
     env.gain.setValueAtTime(0.0001, now);
     env.gain.linearRampToValueAtTime(peak, now + 0.18);
-    env.gain.exponentialRampToValueAtTime(0.0001, now + 1.65);
+    env.gain.exponentialRampToValueAtTime(0.0001, now + 1.75);
 
     osc.connect(lp);
     lp.connect(env);
-    env.connect(this.musicBus);
+
+    // Subtle stereo spatial drift so restored regional chimes shimmer around the listener
+    if (typeof ctx.createStereoPanner === 'function') {
+      const panner = ctx.createStereoPanner();
+      panner.pan.value = Math.sin(this.generativeStep * 1.45) * 0.65;
+      env.connect(panner);
+      panner.connect(this.musicBus);
+    } else {
+      env.connect(this.musicBus);
+    }
 
     osc.start(now);
-    osc.stop(now + 1.7);
+    osc.stop(now + 1.8);
   }
 }

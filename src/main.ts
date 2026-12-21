@@ -1,7 +1,8 @@
 import './styles/main.css';
 import { SoundEngine } from './audio/SoundEngine';
+import { CompassTargetInput, getNextTimeOfDayPreset } from './core/atmosphere';
 import { GameStateManager } from './core/GameStateManager';
-import { REGIONS } from './core/regions';
+import { ALL_REGION_IDS, REGIONS } from './core/regions';
 import {
   createInitialGameState,
   loadGameFromStorage,
@@ -34,6 +35,7 @@ class SoundCoreAdventureApp {
   private lastFrameTime = performance.now();
   private elapsedSeconds = 0;
   private autoSaveTimer = 0;
+  private compassUpdateTimer = 0;
   private onboardingWalkAccum = 0;
   private latestNearby: NearbyInteractable | null = null;
   private compassFocusPos: { x: number; z: number } | null = null;
@@ -53,16 +55,37 @@ class SoundCoreAdventureApp {
     this.player = new PlayerController(
       this.worldScene.scene,
       this.worldScene.renderer.domElement,
-      (msg) => this.ui.showToast(msg),
-      (isDoubleLeap) => {
-        if (this.stateMgr.getState().onboardingStep === 1) {
-          this.stateMgr.getState().onboardingStep = 2;
-          this.ui.renderCenterPrompts();
-        }
-        if (isDoubleLeap) {
-          this.sound.playUiSound('confirm');
-          this.entities.spawnWorldRipple(this.player.position, '#8cf7eb', 5.5);
-        }
+      {
+        onBoundaryNotice: (msg) => this.ui.showToast(msg),
+        onJumpChime: (isDoubleLeap) => {
+          if (this.stateMgr.getState().onboardingStep === 1) {
+            this.stateMgr.getState().onboardingStep = 2;
+            this.ui.renderCenterPrompts();
+          }
+          if (isDoubleLeap) {
+            this.sound.playUiSound('confirm');
+            this.entities.spawnWorldRipple(this.player.position, '#8cf7eb', 5.8);
+            this.worldScene.triggerWorldResonance(this.player.position, '#8cf7eb', 0.85);
+          }
+        },
+        onFootstep: (surface, isSprinting) => {
+          if (this.ui.getActiveModal() !== 'none') return;
+          this.sound.playFootstep(surface, isSprinting);
+          if (surface === 'water') {
+            this.entities.spawnWorldRipple(this.player.position, '#7ee8e2', isSprinting ? 3.2 : 2.1);
+          }
+        },
+        onLand: (surface, impactSpeed) => {
+          if (this.ui.getActiveModal() !== 'none') return;
+          this.sound.playLanding(surface, impactSpeed);
+          if (surface === 'water' || impactSpeed > 9.5) {
+            this.entities.spawnWorldRipple(
+              this.player.position,
+              surface === 'water' ? '#8bf2eb' : '#f2d99a',
+              surface === 'water' ? 4.4 : 2.8
+            );
+          }
+        },
       }
     );
 
@@ -93,19 +116,32 @@ class SoundCoreAdventureApp {
         fresh.audio = { ...this.stateMgr.getState().audio };
         fresh.accessibility = { ...this.stateMgr.getState().accessibility };
         this.stateMgr.replaceState(fresh);
+        this.player.clearHeldInputs();
         this.player.teleportTo(fresh.playerPosition.x, fresh.playerPosition.z);
+        this.player.yaw = Math.PI * 1.25;
+        this.player.cameraYaw = 0.85; // Frame the Canopy Harp-Tree & Shrine ahead!
+        this.player.cameraPitch = 0.22;
+        this.player.snapCamera(this.worldScene.camera);
         this.compassFocusPos = null;
         this.refreshTerrainRestorationIfNeeded(true);
         saveGameToStorage(this.stateMgr.getState());
+        this.sound.playRegionWelcomeChord(REGIONS[fresh.currentRegion].modeId);
+        this.ui.showRegionArrival(fresh.currentRegion);
       },
       onContinueGame: () => {
         const saved = loadGameFromStorage();
         if (saved) {
           this.stateMgr.replaceState(saved);
+          this.player.clearHeldInputs();
           this.player.teleportTo(saved.playerPosition.x, saved.playerPosition.z);
+          this.player.yaw = saved.playerYaw;
+          this.player.cameraPitch = 0.26;
+          this.player.snapCamera(this.worldScene.camera);
           this.sound.setSettings(saved.audio);
           this.sound.setEquippedInstrument(saved.equippedInstrument);
           this.refreshTerrainRestorationIfNeeded(true);
+          this.sound.playRegionWelcomeChord(REGIONS[saved.currentRegion].modeId);
+          this.ui.showRegionArrival(saved.currentRegion);
         }
       },
       onResetSaveData: () => {
@@ -121,11 +157,25 @@ class SoundCoreAdventureApp {
       },
       onInteractNearby: () => this.handleInteractNearby(),
       onTriggerPulse: () => this.handleHarmonicPulse(),
+      onCycleTimeOfDay: () => {
+        const st = this.stateMgr.getState();
+        const nextPreset = getNextTimeOfDayPreset(st.timeOfDay);
+        st.timeOfDay = nextPreset.timeOfDay;
+        this.sound.playUiSound('confirm');
+        this.ui.renderHudAndStones();
+        this.ui.showToast(`Sky shifted to ${nextPreset.label}.`, 2600);
+        saveGameToStorage(st);
+      },
       onFastTravelToWaystone: (regionId) => {
         const wp = REGIONS[regionId].waystonePos;
         this.player.teleportTo(wp.x + 2.2, wp.z + 2.2);
+        this.player.snapCamera(this.worldScene.camera);
         this.sound.playUiSound('restore_bloom');
-        this.entities.spawnWorldRipple(this.player.position, '#7ee8e2', 12);
+        this.sound.playRegionWelcomeChord(REGIONS[regionId].modeId);
+        this.entities.spawnWorldRipple(this.player.position, '#7ee8e2', 13);
+        this.worldScene.triggerWorldResonance(this.player.position, '#7ee8e2', 1.2);
+        this.ui.triggerHarmonyScreenBloom();
+        this.ui.showRegionArrival(regionId);
         this.ui.showToast(`Waystone Song carried you to ${REGIONS[regionId].name}.`);
         this.syncPlayerTransformIntoState();
         saveGameToStorage(this.stateMgr.getState());
@@ -141,7 +191,9 @@ class SoundCoreAdventureApp {
       isTouchControlsVisible: () => this.touchControls.isVisible(),
       onWorldSingMelody: (melody) => this.handleWorldSingMelody(melody),
       onPlayerStoneWorldRipple: (colorHex) => {
-        this.entities.spawnWorldRipple(this.player.position, colorHex, 6.5);
+        this.entities.spawnWorldRipple(this.player.position, colorHex, 6.8);
+        this.worldScene.triggerWorldResonance(this.player.position, colorHex, 0.85);
+        this.player.pulseResonance(colorHex);
       },
     });
 
@@ -150,7 +202,12 @@ class SoundCoreAdventureApp {
     });
     this.refreshTerrainRestorationIfNeeded(true);
 
-    requestAnimationFrame(this.tick);
+    // Optional URL param ?autostart=1 to step directly into the world
+    if (new URLSearchParams(window.location.search).get('autostart') === '1') {
+      this.ui.startFromTitle(false);
+    }
+
+    this.worldScene.scheduleNextFrame(this.tick);
   }
 
   private refreshTerrainRestorationIfNeeded(force: boolean): void {
@@ -188,6 +245,8 @@ class SoundCoreAdventureApp {
       return;
     }
     this.sound.playUiSound('pulse');
+    this.worldScene.triggerWorldResonance(this.player.position, '#7cebe4', 1.35);
+    this.player.pulseResonance('#7cebe4');
     const msg = this.entities.triggerHarmonicPulse(this.player.position, st);
     this.ui.showToast(msg);
   }
@@ -196,6 +255,8 @@ class SoundCoreAdventureApp {
     const st = this.stateMgr.getState();
     this.sound.setEquippedInstrument(st.equippedInstrument);
     this.entities.spawnWorldRipple(this.player.position, '#ffd166', 14);
+    this.worldScene.triggerWorldResonance(this.player.position, '#ffd166', 1.25);
+    this.player.pulseResonance('#ffd166');
 
     this.sound.playMelodySequence(melody.notes, melody.modeId, {
       source: 'player',
@@ -216,6 +277,8 @@ class SoundCoreAdventureApp {
               this.stateMgr.resolveSilence(sil.id);
               this.sound.playUiSound('restore_bloom');
               this.entities.spawnWorldRipple(this.player.position, '#7ee8e2', 16);
+              this.worldScene.triggerWorldResonance(this.player.position, '#7ee8e2', 1.45);
+              this.ui.triggerHarmonyScreenBloom();
               this.ui.showToast(`Your ${melody.emotionLabel} song comforted ${sil.name}!`);
               saveGameToStorage(this.stateMgr.getState());
               return;
@@ -231,6 +294,7 @@ class SoundCoreAdventureApp {
           if (d < 8.5) {
             const { response } = this.stateMgr.communicateMelodyToNpc(npc.id, melody);
             this.sound.playNpcReply(npc, response.replyNotes, REGIONS[npc.regionId].modeId);
+            this.worldScene.triggerWorldResonance(this.player.position, '#f7d07a', 1.0);
             this.ui.showToast(`${npc.name}: ${response.caption}`);
             saveGameToStorage(this.stateMgr.getState());
             return;
@@ -258,7 +322,14 @@ class SoundCoreAdventureApp {
           return;
         }
         this.sound.playUiSound('restore_bloom');
+        this.sound.playRegionWelcomeChord(REGIONS[regId].modeId);
         this.entities.spawnWorldRipple(this.player.position, REGIONS[regId].palette.landmarkColor, 26);
+        this.worldScene.triggerWorldResonance(
+          this.player.position,
+          REGIONS[regId].palette.landmarkColor,
+          1.7
+        );
+        this.ui.triggerHarmonyScreenBloom();
         this.syncPlayerTransformIntoState();
         saveGameToStorage(this.stateMgr.getState());
 
@@ -304,7 +375,8 @@ class SoundCoreAdventureApp {
     if (!def) return;
     this.stateMgr.collectMemory(memoryId);
     this.sound.playUiSound('restore_bloom');
-    this.entities.spawnWorldRipple(this.player.position, '#ffe596', 9);
+    this.entities.spawnWorldRipple(this.player.position, '#ffe596', 9.5);
+    this.worldScene.triggerWorldResonance(this.player.position, '#ffe596', 1.15);
     saveGameToStorage(this.stateMgr.getState());
     this.ui.showToast(`Collected ${def.title} — “${def.excerpt}”`, 6000);
   }
@@ -321,6 +393,96 @@ class SoundCoreAdventureApp {
       return REGIONAL_SHRINES.whispering_grove.conduitPosition;
     }
     return this.compassFocusPos;
+  }
+
+  private buildCompassTargets(): CompassTargetInput[] {
+    const st = this.stateMgr.getState();
+    const targets: CompassTargetInput[] = [];
+
+    const echoFocus = this.getEchoGuidanceTarget();
+    if (echoFocus) {
+      targets.push({
+        id: 'echo_focus',
+        label: 'Focus',
+        x: echoFocus.x,
+        z: echoFocus.z,
+        kind: 'focus',
+        color: '#f7d277',
+      });
+    }
+
+    // Current region's Shrine (if unattuned) and Conduit (if unrestored)
+    const curShrine = REGIONAL_SHRINES[st.currentRegion];
+    if (!st.attunedShrines.includes(st.currentRegion)) {
+      targets.push({
+        id: `shrine_${st.currentRegion}`,
+        label: curShrine.name,
+        x: curShrine.position.x,
+        z: curShrine.position.z,
+        kind: 'shrine',
+        color: '#78ebe3',
+      });
+    } else if (!st.restoredConduits.includes(st.currentRegion)) {
+      targets.push({
+        id: `conduit_${st.currentRegion}`,
+        label: REGIONS[st.currentRegion].landmarkName,
+        x: curShrine.conduitPosition.x,
+        z: curShrine.conduitPosition.z,
+        kind: 'landmark',
+        color: REGIONS[st.currentRegion].palette.landmarkColor,
+      });
+    }
+
+    // Nearest unresolved Silence within 120m
+    let nearestSil: (typeof SILENCE_ENCOUNTERS)[number] | null = null;
+    let nearestSilDist = 120;
+    for (const sil of SILENCE_ENCOUNTERS) {
+      if (st.resolvedSilences.includes(sil.id)) continue;
+      const d = Math.hypot(
+        sil.position.x - this.player.position.x,
+        sil.position.z - this.player.position.z
+      );
+      if (d < nearestSilDist) {
+        nearestSilDist = d;
+        nearestSil = sil;
+      }
+    }
+    if (nearestSil) {
+      targets.push({
+        id: nearestSil.id,
+        label: nearestSil.name,
+        x: nearestSil.position.x,
+        z: nearestSil.position.z,
+        kind: 'silence',
+        color: '#c88cff',
+      });
+    }
+
+    // Nearest neighboring unlocked landmark
+    let nearestRegId: RegionId | null = null;
+    let nearestRegDist = Infinity;
+    for (const rId of ALL_REGION_IDS) {
+      if (rId === st.currentRegion || !this.stateMgr.isRegionAccessible(rId)) continue;
+      const c = REGIONS[rId].center;
+      const d = Math.hypot(c.x - this.player.position.x, c.z - this.player.position.z);
+      if (d < nearestRegDist) {
+        nearestRegDist = d;
+        nearestRegId = rId;
+      }
+    }
+    if (nearestRegId) {
+      const reg = REGIONS[nearestRegId];
+      targets.push({
+        id: `landmark_${nearestRegId}`,
+        label: reg.name,
+        x: reg.center.x,
+        z: reg.center.z,
+        kind: 'landmark',
+        color: reg.palette.landmarkColor,
+      });
+    }
+
+    return targets;
   }
 
   private tick = (now: number): void => {
@@ -349,12 +511,14 @@ class SoundCoreAdventureApp {
         onCollectShard: (silenceId, shardIdx) => {
           const count = this.stateMgr.collectSilenceShard(silenceId, shardIdx);
           this.sound.playUiSound('confirm');
+          this.worldScene.triggerWorldResonance(this.player.position, '#7cebe4', 0.9);
           this.ui.showToast(`Collected resonant chime-shard (${count}/3)!`);
           saveGameToStorage(st);
         },
         onDiscoverWaystone: (regionId) => {
           if (this.stateMgr.discoverWaystone(regionId)) {
             this.sound.playUiSound('confirm');
+            this.worldScene.triggerWorldResonance(this.player.position, '#f7d277', 1.1);
             this.ui.showToast(`Discovered ${REGIONS[regionId].name} Waystone!`);
             saveGameToStorage(st);
           }
@@ -375,8 +539,13 @@ class SoundCoreAdventureApp {
       this.worldScene.colliders,
       st,
       entityFrame.activeUpdraftLift,
-      this.getEchoGuidanceTarget()
+      this.getEchoGuidanceTarget(),
+      inGame
     );
+
+    if (!inGame) {
+      this.worldScene.applyTitleCameraTour(this.elapsedSeconds, st.accessibility.reduceMotion);
+    }
 
     // Advance organic step 0 onboarding after walking 9 meters
     if (inGame && st.onboardingStep === 0 && moveStats.movedDistance > 0) {
@@ -394,7 +563,8 @@ class SoundCoreAdventureApp {
       this.ui.renderHudAndStones();
       if (inGame) {
         const reg = REGIONS[nextRegion];
-        this.ui.showToast(`Entering ${reg.name} — ${reg.emotionLabel} (${reg.landmarkName})`);
+        this.sound.playRegionWelcomeChord(reg.modeId);
+        this.ui.showRegionArrival(nextRegion);
       }
     }
 
@@ -411,11 +581,26 @@ class SoundCoreAdventureApp {
     });
 
     if (inGame) {
+      this.ui.updateAtmosphereVignette(entityFrame.nearSilenceIntensity01);
+
+      this.compassUpdateTimer += dt;
+      if (this.compassUpdateTimer >= 0.065) {
+        this.compassUpdateTimer = 0;
+        this.ui.updateHorizonCompass(
+          this.player.position.x,
+          this.player.position.z,
+          this.player.yaw,
+          this.buildCompassTargets()
+        );
+      }
+
       this.sound.updateWorldAudio(dt, {
         regionId: st.currentRegion,
         restorationPercent: activeRestoration,
         nearSilence01: entityFrame.nearSilenceIntensity01,
         weather: REGIONS[st.currentRegion].weather,
+        isGliding: this.player.isGliding,
+        inUpdraft: entityFrame.activeUpdraftLift > 0,
       });
 
       this.autoSaveTimer += dt;
@@ -424,10 +609,12 @@ class SoundCoreAdventureApp {
         this.syncPlayerTransformIntoState();
         saveGameToStorage(st);
       }
+    } else {
+      this.ui.updateAtmosphereVignette(0);
     }
 
     this.worldScene.render();
-    requestAnimationFrame(this.tick);
+    this.worldScene.scheduleNextFrame(this.tick);
   };
 }
 
